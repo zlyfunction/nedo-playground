@@ -1,0 +1,5 @@
+gen/raw/
+gen/logs/
+gen/fonts/
+gen/nedo/
+__pycache__/

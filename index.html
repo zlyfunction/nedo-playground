@@ -1,0 +1,833 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover">
+<title>NeDO Playground — Neural Cloth &amp; Jelly</title>
+<meta name="description" content="Cloth and soft-body scenes solved by NeDO, a 110K-parameter learned optimizer, replayed in the browser.">
+<link rel="icon" href="data:image/svg+xml,<svg xmlns=%22http://www.w3.org/2000/svg%22 viewBox=%220 0 64 64%22><circle cx=%2216%22 cy=%2232%22 r=%2210%22 fill=%22%234285F4%22/><circle cx=%2232%22 cy=%2232%22 r=%227%22 fill=%22%23EA4335%22/><circle cx=%2246%22 cy=%2232%22 r=%227%22 fill=%22%23FBBC05%22/><circle cx=%2257%22 cy=%2232%22 r=%225%22 fill=%22%2334A853%22/></svg>">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Google+Sans:wght@400;500;700&family=Google+Sans+Text:wght@400;500&family=Roboto+Mono:wght@400;500&family=Material+Symbols+Rounded:opsz,wght,FILL,GRAD@20..24,400,0..1,0&display=swap" rel="stylesheet">
+<script>
+    (function () {
+        var t = localStorage.getItem('theme');
+        if (!t) t = matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light';
+        document.documentElement.dataset.theme = t;
+        document.documentElement.lang = (localStorage.getItem('lang') === 'zh') ? 'zh' : 'en';
+    })();
+</script>
+<style>
+    :root {
+        --blue: #4285F4; --red: #EA4335; --yellow: #FBBC05; --green: #34A853;
+        --surface: rgba(255, 255, 255, 0.78);
+        --surface-strong: #ffffff;
+        --on-surface: #1f1f1f;
+        --on-surface-variant: #5f6368;
+        --outline: rgba(60, 64, 67, 0.16);
+        --chip-on: #d3e3fd;
+        --chip-on-fg: #041e49;
+        --track: rgba(60, 64, 67, 0.18);
+        --shadow: 0 1px 2px rgba(60, 64, 67, 0.18), 0 4px 16px rgba(60, 64, 67, 0.12);
+        --bg-a: #ffffff; --bg-b: #eef1f5;
+        --glow: 0.32;
+    }
+    html[data-theme="dark"] {
+        --surface: rgba(32, 33, 36, 0.74);
+        --surface-strong: #2d2f31;
+        --on-surface: #e3e3e3;
+        --on-surface-variant: #a8adb3;
+        --outline: rgba(232, 234, 237, 0.14);
+        --chip-on: #0842a0;
+        --chip-on-fg: #d3e3fd;
+        --track: rgba(232, 234, 237, 0.2);
+        --shadow: 0 1px 2px rgba(0, 0, 0, 0.5), 0 6px 22px rgba(0, 0, 0, 0.45);
+        --bg-a: #1b1d22; --bg-b: #0c0d10;
+        --glow: 0.22;
+    }
+    * { margin: 0; padding: 0; box-sizing: border-box; }
+    html, body { height: 100%; }
+    body {
+        overflow: hidden; color: var(--on-surface);
+        font-family: 'Google Sans Text', 'Google Sans', Roboto, system-ui, sans-serif;
+        background: radial-gradient(120% 90% at 50% 0%, var(--bg-a) 0%, var(--bg-b) 100%);
+        -webkit-font-smoothing: antialiased;
+    }
+    /* soft four-colour aurora behind the canvas */
+    #aurora { position: fixed; inset: 0; pointer-events: none; overflow: hidden; }
+    #aurora i {
+        position: absolute; width: 46vmax; height: 46vmax; border-radius: 50%;
+        filter: blur(90px); opacity: var(--glow); mix-blend-mode: normal;
+        animation: drift 26s ease-in-out infinite alternate;
+    }
+    #aurora i:nth-child(1) { background: var(--blue);   left: -14vmax; top: -18vmax; }
+    #aurora i:nth-child(2) { background: var(--red);    right: -16vmax; top: -12vmax; animation-delay: -6s; }
+    #aurora i:nth-child(3) { background: var(--yellow); right: -10vmax; bottom: -22vmax; animation-delay: -12s; opacity: calc(var(--glow) * 0.8); }
+    #aurora i:nth-child(4) { background: var(--green);  left: -12vmax; bottom: -24vmax; animation-delay: -18s; }
+    @keyframes drift { to { transform: translate(6vmax, 4vmax) scale(1.12); } }
+    @media (prefers-reduced-motion: reduce) { #aurora i { animation: none; } }
+
+    canvas#view { position: fixed; inset: 0; width: 100%; height: 100%; display: block; touch-action: none; outline: none; }
+
+    .ms { font-family: 'Material Symbols Rounded'; font-weight: normal; font-style: normal; font-size: 22px;
+          line-height: 1; letter-spacing: normal; text-transform: none; display: inline-block; white-space: nowrap;
+          -webkit-font-feature-settings: 'liga'; font-feature-settings: 'liga'; font-variation-settings: 'FILL' 1; }
+    .glass { background: var(--surface); backdrop-filter: blur(18px) saturate(1.4); -webkit-backdrop-filter: blur(18px) saturate(1.4);
+             border: 1px solid var(--outline); box-shadow: var(--shadow); }
+
+    /* ---------------------------------------------------------------- top bar */
+    #topbar {
+        position: fixed; top: max(14px, env(safe-area-inset-top)); left: 50%; transform: translateX(-50%);
+        display: flex; align-items: center; gap: 6px; padding: 6px; border-radius: 999px; z-index: 5;
+        max-width: calc(100vw - 24px);
+    }
+    .icon-btn {
+        width: 40px; height: 40px; border-radius: 50%; border: 0; background: transparent; color: var(--on-surface-variant);
+        display: grid; place-items: center; cursor: pointer; text-decoration: none; flex-shrink: 0;
+        transition: background .15s, color .15s; -webkit-tap-highlight-color: transparent;
+    }
+    .icon-btn:hover { background: var(--outline); color: var(--on-surface); }
+    #brand { display: flex; align-items: center; gap: 9px; padding: 0 10px 0 4px; white-space: nowrap; }
+    #brand .dots { display: flex; gap: 3px; align-items: center; }
+    #brand .dots b { width: 9px; height: 9px; border-radius: 50%; display: block; }
+    #brand .dots b:nth-child(1) { background: var(--blue); }
+    #brand .dots b:nth-child(2) { background: var(--red); }
+    #brand .dots b:nth-child(3) { background: var(--yellow); }
+    #brand .dots b:nth-child(4) { background: var(--green); }
+    #brand .name { font-family: 'Google Sans', sans-serif; font-size: 18px; font-weight: 500; letter-spacing: -0.01em; }
+    #brand .name em { font-style: normal; color: var(--on-surface-variant); font-weight: 400; }
+    .seg { display: flex; background: var(--outline); border-radius: 999px; padding: 3px; gap: 2px; }
+    .seg button {
+        border: 0; background: transparent; color: var(--on-surface-variant); cursor: pointer;
+        font: 500 14px 'Google Sans', sans-serif; padding: 8px 14px; border-radius: 999px;
+        display: flex; align-items: center; gap: 6px; white-space: nowrap; transition: all .18s;
+        -webkit-tap-highlight-color: transparent;
+    }
+    .seg button .ms { font-size: 18px; }
+    .seg button.on { background: var(--surface-strong); color: var(--on-surface); box-shadow: 0 1px 3px rgba(0,0,0,.15); }
+    .seg button:not(.on):hover { color: var(--on-surface); }
+    #btnLang { font: 500 13px 'Google Sans', sans-serif; }
+
+    /* ---------------------------------------------------------------- caption card */
+    #caption {
+        position: fixed; left: max(16px, env(safe-area-inset-left)); top: 86px; width: 300px; padding: 16px 18px 14px;
+        border-radius: 22px; z-index: 4; transition: opacity .3s;
+    }
+    #caption h1 { font: 500 22px/1.2 'Google Sans', sans-serif; letter-spacing: -0.015em; margin-bottom: 6px; }
+    #caption p { font-size: 13.5px; line-height: 1.5; color: var(--on-surface-variant); }
+    #caption .stats { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 12px; }
+    #caption .stat {
+        font: 500 11.5px 'Roboto Mono', monospace; padding: 4px 9px; border-radius: 8px;
+        border: 1px solid var(--outline); color: var(--on-surface-variant); white-space: nowrap;
+    }
+    #caption .stat b { color: var(--on-surface); font-weight: 500; }
+    #caption .swatches { display: flex; gap: 5px; margin-top: 12px; }
+    #caption .swatches i { width: 18px; height: 6px; border-radius: 3px; display: block; }
+    #caption a { color: var(--blue); text-decoration: none; font-weight: 500; }
+    #caption a:hover { text-decoration: underline; }
+    #caption .cite { margin-top: 10px; font-size: 12px; }
+
+    /* ---------------------------------------------------------------- player */
+    #player {
+        position: fixed; bottom: max(18px, env(safe-area-inset-bottom)); left: 50%; transform: translateX(-50%);
+        width: min(720px, calc(100vw - 24px)); padding: 8px 14px 8px 8px; border-radius: 999px;
+        display: flex; align-items: center; gap: 10px; z-index: 5;
+    }
+    #btnPlay {
+        width: 48px; height: 48px; border-radius: 50%; border: 0; cursor: pointer; flex-shrink: 0;
+        background: var(--blue); color: #fff; display: grid; place-items: center;
+        box-shadow: 0 2px 6px rgba(66,133,244,.45); transition: transform .12s, box-shadow .12s;
+        -webkit-tap-highlight-color: transparent;
+    }
+    #btnPlay:hover { box-shadow: 0 4px 14px rgba(66,133,244,.55); }
+    #btnPlay:active { transform: scale(.94); }
+    #btnPlay .ms { font-size: 28px; }
+    #time { font: 500 12.5px 'Roboto Mono', monospace; color: var(--on-surface-variant); min-width: 92px; text-align: center; flex-shrink: 0; }
+    #scrubWrap { position: relative; flex: 1; height: 28px; display: flex; align-items: center; }
+    #scrubTrack { position: absolute; left: 0; right: 0; height: 6px; border-radius: 3px; background: var(--track); overflow: hidden; }
+    #scrubFill {
+        position: absolute; left: 0; top: 0; bottom: 0; width: 0%;
+        background: linear-gradient(90deg, var(--blue) 0 25%, var(--red) 25% 50%, var(--yellow) 50% 75%, var(--green) 75% 100%);
+        background-size: var(--full, 600px) 100%;
+    }
+    #scrub { position: relative; width: 100%; -webkit-appearance: none; appearance: none; background: transparent; height: 28px; cursor: pointer; margin: 0; }
+    #scrub:focus { outline: none; }
+    #scrub::-webkit-slider-thumb { -webkit-appearance: none; width: 18px; height: 18px; border-radius: 50%; background: var(--surface-strong); border: 3px solid var(--blue); box-shadow: 0 1px 4px rgba(0,0,0,.3); }
+    #scrub::-moz-range-thumb { width: 14px; height: 14px; border-radius: 50%; background: var(--surface-strong); border: 3px solid var(--blue); box-shadow: 0 1px 4px rgba(0,0,0,.3); }
+    #scrub::-moz-range-track { background: transparent; }
+    .chip {
+        border: 1px solid var(--outline); background: transparent; color: var(--on-surface-variant); cursor: pointer;
+        font: 500 12.5px 'Google Sans', sans-serif; height: 32px; padding: 0 11px; border-radius: 10px;
+        display: flex; align-items: center; gap: 5px; white-space: nowrap; flex-shrink: 0; transition: all .15s;
+        -webkit-tap-highlight-color: transparent;
+    }
+    .chip .ms { font-size: 18px; }
+    .chip:hover { color: var(--on-surface); background: var(--outline); }
+    .chip.on { background: var(--chip-on); color: var(--chip-on-fg); border-color: transparent; }
+
+    /* ---------------------------------------------------------------- loader */
+    #loader { position: fixed; inset: 0; display: grid; place-items: center; z-index: 3; pointer-events: none; transition: opacity .4s; }
+    #loader .dots { display: flex; gap: 10px; }
+    #loader .dots b { width: 14px; height: 14px; border-radius: 50%; animation: hop 1s ease-in-out infinite; display: block; }
+    #loader .dots b:nth-child(1) { background: var(--blue); }
+    #loader .dots b:nth-child(2) { background: var(--red); animation-delay: .12s; }
+    #loader .dots b:nth-child(3) { background: var(--yellow); animation-delay: .24s; }
+    #loader .dots b:nth-child(4) { background: var(--green); animation-delay: .36s; }
+    #loader p { margin-top: 18px; font: 500 13px 'Google Sans', sans-serif; color: var(--on-surface-variant); text-align: center; }
+    @keyframes hop { 0%, 60%, 100% { transform: translateY(0); } 30% { transform: translateY(-14px); } }
+
+    #hint { transition: opacity .6s; position: fixed; right: max(18px, env(safe-area-inset-right)); top: 92px; font-size: 12px; color: var(--on-surface-variant);
+            padding: 7px 12px; border-radius: 999px; z-index: 4; display: flex; gap: 6px; align-items: center; }
+    #hint .ms { font-size: 16px; }
+
+    body.capture #topbar, body.capture #caption, body.capture #hint, body.capture #player, body.capture #loader { display: none !important; }
+    @media (max-width: 760px) {
+        #brand .name em, .seg button .lbl-long, #hint { display: none; }
+        #caption { top: auto; bottom: 92px; left: 12px; right: 12px; width: auto; padding: 12px 14px; }
+        #caption h1 { font-size: 18px; }
+        #caption p { font-size: 12.5px; }
+        #caption.collapsed p, #caption.collapsed .stats, #caption.collapsed .cite, #caption.collapsed .swatches { display: none; }
+        #time { display: none; }
+        .chip .lbl { display: none; }
+        .chip { padding: 0 7px; }
+        .seg button { padding: 8px 11px; }
+    }
+    @media (max-width: 480px) {
+        #brand { display: none; }
+        .seg button:not(.on) .lbl { display: none; }
+        #topbar { gap: 2px; }
+    }
+</style>
+</head>
+<body>
+<div id="aurora"><i></i><i></i><i></i><i></i></div>
+<canvas id="view" tabindex="0" aria-label="3D simulation playback; drag to orbit, scroll to zoom"></canvas>
+
+<div id="topbar" class="glass">
+    <a class="icon-btn" href="../index.html" title="Home" aria-label="Back to homepage"><span class="ms">arrow_back</span></a>
+    <div id="brand"><span class="dots"><b></b><b></b><b></b><b></b></span><span class="name">NeDO <em>Playground</em></span></div>
+    <div class="seg" role="tablist" id="sceneTabs"></div>
+    <button class="icon-btn" id="btnLang" title="中文 / English" aria-label="Switch language">中</button>
+    <button class="icon-btn" id="btnTheme" title="Light / dark" aria-label="Toggle dark mode"><span class="ms">dark_mode</span></button>
+</div>
+
+<div id="caption" class="glass">
+    <h1 id="capTitle"></h1>
+    <p id="capText"></p>
+    <div class="swatches" id="capSwatches"></div>
+    <div class="stats" id="capStats"></div>
+    <p class="cite" id="capCite"></p>
+</div>
+<div id="hint" class="glass"><span class="ms">3d_rotation</span><span data-i18n="hint"></span></div>
+
+<div id="loader"><div><div class="dots"><b></b><b></b><b></b><b></b></div><p id="loaderText"></p></div></div>
+
+<div id="player" class="glass">
+    <button id="btnPlay" aria-label="Play / pause"><span class="ms">pause</span></button>
+    <span id="time">0.00 / 0.00 s</span>
+    <div id="scrubWrap">
+        <div id="scrubTrack"><div id="scrubFill"></div></div>
+        <input id="scrub" type="range" min="0" max="1000" value="0" step="1" aria-label="Timeline">
+    </div>
+    <button class="chip" id="btnSpeed" title="Playback speed"><span class="ms">speed</span><span>1×</span></button>
+    <button class="chip" id="btnMesh" title="Show the simulation mesh"><span class="ms">grid_4x4</span><span class="lbl" data-i18n="mesh"></span></button>
+    <button class="chip on" id="btnOrbit" title="Auto-orbit camera"><span class="ms">360</span><span class="lbl" data-i18n="orbit"></span></button>
+</div>
+
+<script type="importmap">
+{
+    "imports": {
+        "three": "https://cdn.jsdelivr.net/npm/three@0.170.0/build/three.module.js",
+        "three/addons/": "https://cdn.jsdelivr.net/npm/three@0.170.0/examples/jsm/"
+    }
+}
+</script>
+<script type="module">
+import * as THREE from 'three';
+import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
+import { RoomEnvironment } from 'three/addons/environments/RoomEnvironment.js';
+
+// ------------------------------------------------------------------ copy
+const SCENES = [
+    {
+        id: 'cloth_spin', icon: 'texture', camera: { target: [0, 0.42, 0], position: [1.55, 1.15, 1.8] },
+        tab: { en: 'Silk', zh: '布料' }, tabLong: { en: 'Silk twirl', zh: '丝绸旋转' },
+        title: { en: 'Four-colour silk twirl', zh: '四色丝绸旋转' },
+        text: {
+            en: 'Four sheets of silk in Google blue, red, yellow and green drop onto a ball on a stand. The ball spins two turns, friction drags the layers round, and the hems flare out and settle. All four layers touch each other, and no classical Newton or Gauss–Seidel iteration is used anywhere.',
+            zh: '谷歌蓝、红、黄、绿四层丝绸落到支架上的球上。球转两圈，摩擦力带着布料一起转，裙摆向外甩开，再慢慢落下。四层布料彼此接触，全程没有用传统的牛顿法或 Gauss–Seidel 迭代。',
+        },
+    },
+    {
+        id: 'curtain_reveal', icon: 'curtains', camera: { target: [0, 0.56, 0], position: [0.55, 0.82, 3.05] },
+        tab: { en: 'Curtain', zh: '幕布' }, tabLong: { en: 'Curtain call', zh: '开幕' },
+        title: { en: 'Curtain call', zh: '开幕' },
+        text: {
+            en: 'Two velvet panels hang from a rail. Their top rings slide outward and gather into pleats, and the folds ripple all the way down to the hem as the curtain opens on the Google G.',
+            zh: '两片丝绒幕布挂在横杆上。顶部的挂环向两侧滑开、收拢成褶，褶皱一路传到下摆，幕布拉开，露出后面的 Google G。',
+        },
+    },
+    {
+        id: 'jelly_google', icon: 'bubble_chart', camera: { target: [0.02, 0.12, 0], position: [0.5, 0.58, 2.1] },
+        tab: { en: 'Jelly', zh: '弹性' }, tabLong: { en: 'Jelly Google', zh: '果冻 Google' },
+        title: { en: 'Jelly Google', zh: '果冻 Google' },
+        text: {
+            en: 'The six letters, cut from Google Sans and filled with tetrahedra, fall one after another, squash on the floor and wobble back. NeDO was trained only on single-layer garments and never saw a volumetric solid, yet it solves this soft-body scene as well.',
+            zh: '六个字母用 Google Sans 字形切出来、内部填满四面体网格，依次落地、压扁，再弹回去晃动。NeDO 只用单层衣服训练过，从没见过实心体，但同样解出了这个弹性体场景。',
+        },
+    },
+];
+const I18N = {
+    hint: { en: 'Drag to orbit · scroll to zoom', zh: '拖动旋转 · 滚轮缩放' },
+    mesh: { en: 'Mesh', zh: '网格' },
+    orbit: { en: 'Orbit', zh: '环绕' },
+    loading: { en: 'Loading simulation…', zh: '正在加载仿真数据…' },
+    verts: { en: 'verts', zh: '顶点' },
+    tris: { en: 'tris', zh: '三角形' },
+    frames: { en: 'frames', zh: '帧' },
+    cite: {
+        en: 'Solver: <a href="https://zhoujingyu.com/nedo/" target="_blank" rel="noopener">NeDO</a> — Neural Deformable Optimizer (Zhou, Zhou, Cao, Macklin &amp; Chen, 2026), its released 110K-parameter checkpoint, run offline and replayed here.',
+        zh: '求解器：<a href="https://zhoujingyu.com/nedo/" target="_blank" rel="noopener">NeDO</a> — Neural Deformable Optimizer（Zhou, Zhou, Cao, Macklin &amp; Chen, 2026），用的是官方发布的 11 万参数权重，离线算好后在这里回放。',
+    },
+};
+let lang = document.documentElement.lang === 'zh' ? 'zh' : 'en';
+const t = (o) => o[lang] ?? o.en;
+
+// ------------------------------------------------------------------ renderer
+const canvas = document.getElementById('view');
+const renderer = new THREE.WebGLRenderer({ canvas, antialias: true, alpha: true, powerPreference: 'high-performance' });
+renderer.setPixelRatio(Math.min(devicePixelRatio, 2));
+renderer.setSize(innerWidth, innerHeight);
+renderer.outputColorSpace = THREE.SRGBColorSpace;
+renderer.toneMapping = THREE.NeutralToneMapping;
+renderer.toneMappingExposure = 1.0;
+renderer.shadowMap.enabled = true;
+renderer.shadowMap.type = THREE.VSMShadowMap;
+
+const scene = new THREE.Scene();
+const pmrem = new THREE.PMREMGenerator(renderer);
+scene.environment = pmrem.fromScene(new RoomEnvironment(), 0.04).texture;
+scene.environmentIntensity = 0.85;
+
+const camera = new THREE.PerspectiveCamera(36, innerWidth / innerHeight, 0.02, 60);
+camera.position.set(1.4, 1.0, 1.6);
+const controls = new OrbitControls(camera, canvas);
+controls.enableDamping = true;
+controls.dampingFactor = 0.08;
+controls.autoRotate = true;
+controls.autoRotateSpeed = 0.45;
+controls.minDistance = 0.35;
+controls.maxDistance = 6;
+controls.maxPolarAngle = Math.PI * 0.495;
+
+const hemi = new THREE.HemisphereLight(0xffffff, 0xdde3ea, 0.55);
+scene.add(hemi);
+const key = new THREE.DirectionalLight(0xffffff, 2.3);
+key.position.set(1.6, 3.2, 1.2);
+key.castShadow = true;
+key.shadow.mapSize.set(2048, 2048);
+key.shadow.camera.left = -1.6; key.shadow.camera.right = 1.6;
+key.shadow.camera.top = 1.6; key.shadow.camera.bottom = -1.6;
+key.shadow.camera.near = 0.5; key.shadow.camera.far = 8;
+key.shadow.radius = 7; key.shadow.blurSamples = 16;
+key.shadow.bias = -0.0004;
+scene.add(key);
+const rim = new THREE.DirectionalLight(0xbcd4ff, 0.9);
+rim.position.set(-2.2, 1.4, -1.8);
+scene.add(rim);
+
+// ground: a soft round "stage" that fades into the page background
+function stageTexture() {
+    const c = document.createElement('canvas'); c.width = c.height = 512;
+    const g = c.getContext('2d');
+    const grd = g.createRadialGradient(256, 256, 0, 256, 256, 256);
+    for (let k = 0; k <= 16; k++) {
+        const r = k / 16, a = Math.pow(1 - THREE.MathUtils.smoothstep(r, 0.12, 1.0), 1.6);
+        grd.addColorStop(r, `rgba(255,255,255,${a.toFixed(3)})`);
+    }
+    g.fillStyle = grd; g.fillRect(0, 0, 512, 512);
+    const tex = new THREE.CanvasTexture(c); tex.colorSpace = THREE.SRGBColorSpace;
+    return tex;
+}
+const stageMat = new THREE.MeshStandardMaterial({ color: 0xffffff, roughness: 0.92, metalness: 0, transparent: true, alphaMap: stageTexture(), depthWrite: false });
+const stage = new THREE.Mesh(new THREE.CircleGeometry(4.5, 128), stageMat);
+stage.rotation.x = -Math.PI / 2; stage.receiveShadow = true; stage.renderOrder = -1;
+scene.add(stage);
+const shadowCatcher = new THREE.Mesh(new THREE.CircleGeometry(4.5, 128), new THREE.ShadowMaterial({ opacity: 0.22 }));
+shadowCatcher.rotation.x = -Math.PI / 2; shadowCatcher.position.y = 0.0005; shadowCatcher.receiveShadow = true;
+scene.add(shadowCatcher);
+
+// ------------------------------------------------------------------ procedural textures
+function weaveNormalMap() {
+    // fine twill weave as a height field -> normal map, gives the silk its thread sparkle
+    const n = 256, h = new Float32Array(n * n);
+    for (let y = 0; y < n; y++) for (let x = 0; x < n; x++) {
+        const u = x / n * 32 * Math.PI * 2, v = y / n * 32 * Math.PI * 2;
+        const warp = Math.sin(u) * 0.5 + 0.5, weft = Math.sin(v) * 0.5 + 0.5;
+        const over = Math.sin((x + y) / n * 16 * Math.PI * 2) > 0;
+        h[y * n + x] = over ? warp * 0.8 + weft * 0.2 : weft * 0.8 + warp * 0.2;
+    }
+    const c = document.createElement('canvas'); c.width = c.height = n;
+    const g = c.getContext('2d'); const img = g.createImageData(n, n);
+    for (let y = 0; y < n; y++) for (let x = 0; x < n; x++) {
+        const dx = h[y * n + (x + 1) % n] - h[y * n + (x - 1 + n) % n];
+        const dy = h[((y + 1) % n) * n + x] - h[((y - 1 + n) % n) * n + x];
+        const s = 1.4, nx = -dx * s, ny = -dy * s, nz = 1, l = Math.hypot(nx, ny, nz);
+        const i = (y * n + x) * 4;
+        img.data[i] = (nx / l * 0.5 + 0.5) * 255; img.data[i + 1] = (ny / l * 0.5 + 0.5) * 255;
+        img.data[i + 2] = (nz / l * 0.5 + 0.5) * 255; img.data[i + 3] = 255;
+    }
+    g.putImageData(img, 0, 0);
+    const tex = new THREE.CanvasTexture(c);
+    tex.wrapS = tex.wrapT = THREE.RepeatWrapping; tex.repeat.set(10, 10); tex.anisotropy = 8;
+    return tex;
+}
+function ballTexture() {
+    // porcelain ball with four thin coloured bands so its spin reads clearly
+    const c = document.createElement('canvas'); c.width = 1024; c.height = 512;
+    const g = c.getContext('2d');
+    g.fillStyle = '#f8f9fa'; g.fillRect(0, 0, 1024, 512);
+    const cols = ['#4285F4', '#EA4335', '#FBBC05', '#34A853'];
+    for (let k = 0; k < 4; k++) {
+        g.fillStyle = cols[k];
+        g.save(); g.translate(k * 256 + 128, 256);
+        g.beginPath(); g.roundRect(-10, -150, 20, 300, 10); g.fill();
+        g.restore();
+    }
+    const tex = new THREE.CanvasTexture(c); tex.colorSpace = THREE.SRGBColorSpace; tex.anisotropy = 8;
+    return tex;
+}
+const WEAVE = weaveNormalMap();
+const BALL_TEX = ballTexture();
+
+function clothMaterial(hex) {
+    const col = new THREE.Color(hex);
+    return new THREE.MeshPhysicalMaterial({
+        color: col, roughness: 0.5, metalness: 0.0, side: THREE.DoubleSide,
+        sheen: 0.8, sheenRoughness: 0.35, sheenColor: col.clone().lerp(new THREE.Color(0xffffff), 0.25),
+        normalMap: WEAVE, normalScale: new THREE.Vector2(0.12, 0.12),
+        specularIntensity: 0.6,
+        polygonOffset: true, polygonOffsetFactor: 1, polygonOffsetUnits: 1,
+    });
+}
+function jellyMaterial(hex) {
+    const col = new THREE.Color(hex);
+    return new THREE.MeshPhysicalMaterial({
+        color: col, roughness: 0.32, metalness: 0, ior: 1.4, specularIntensity: 0.8,
+        emissive: col, emissiveIntensity: 0.16,
+        clearcoat: 0.6, clearcoatRoughness: 0.08,
+        sheen: 1.0, sheenColor: col.clone().lerp(new THREE.Color(0xffffff), 0.45), sheenRoughness: 0.28,
+        polygonOffset: true, polygonOffsetFactor: 1, polygonOffsetUnits: 1,
+    });
+}
+const wireMat = new THREE.MeshBasicMaterial({ color: 0x202124, wireframe: true, transparent: true, opacity: 0.28 });
+
+// ------------------------------------------------------------------ data loading
+async function gunzip(resp) {
+    if (!resp.ok) throw new Error(resp.status + ' ' + resp.url);
+    const ds = new DecompressionStream('gzip');
+    return new Response(resp.body.pipeThrough(ds)).arrayBuffer();
+}
+const cache = new Map();
+async function loadScene(id) {
+    if (cache.has(id)) return cache.get(id);
+    const p = (async () => {
+        const [meta, buf] = await Promise.all([
+            fetch(`./data/${id}/scene.json`).then(r => r.json()),
+            fetch(`./data/${id}/frames.bin.gz`).then(gunzip),
+        ]);
+        // integrate the delta-encoded int16 stream back into absolute values (once)
+        const q = new Int16Array(buf);
+        const per = q.length / meta.numFrames;
+        for (let i = per; i < q.length; i++) q[i] = (q[i] + q[i - per]) << 16 >> 16;
+        meta.frames = q; meta.perFrame = per;
+        return meta;
+    })();
+    cache.set(id, p);
+    return p;
+}
+
+// ------------------------------------------------------------------ scene objects
+let current = null;      // { meta, mesh, geo, wire, bodies: [...] }
+const root = new THREE.Group();
+scene.add(root);
+let showMesh = false;
+
+function dequant(meta) {
+    const mn = meta.bounds.min, mx = meta.bounds.max;
+    return [0, 1, 2].map(a => [mn[a], (mx[a] - mn[a]) / 32767]);
+}
+
+function buildObjects(meta) {
+    root.clear();
+    const dq = dequant(meta);
+    const nv = meta.mesh.numVerts;
+    const idx = meta.mesh.indices;
+    const src = new Float32Array(nv * 3);
+    writeFrame(src, meta, 0, 0, 0, nv, dq);
+    // Solids are extruded glyphs: split vertices between the flat faces and the curved sides so
+    // the letters shade with crisp edges instead of smearing one normal across a 90° corner.
+    let split = null, ridx = idx, rn = nv;
+    if (meta.kind === 'tet') {
+        const seen = new Map(), map = [];
+        ridx = new Uint32Array(idx.length);
+        const a = new THREE.Vector3(), b = new THREE.Vector3(), c = new THREE.Vector3();
+        for (let f = 0; f < idx.length / 3; f++) {
+            a.fromArray(src, idx[3 * f] * 3); b.fromArray(src, idx[3 * f + 1] * 3); c.fromArray(src, idx[3 * f + 2] * 3);
+            const n = b.sub(a).cross(c.sub(a)).normalize();
+            const cls = n.z > 0.72 ? 1 : n.z < -0.72 ? 2 : 0;
+            for (let k = 0; k < 3; k++) {
+                const v = idx[3 * f + k], key = v * 3 + cls;
+                let r = seen.get(key);
+                if (r === undefined) { r = map.length; seen.set(key, r); map.push(v); }
+                ridx[3 * f + k] = r;
+            }
+        }
+        split = Uint32Array.from(map); rn = map.length;
+    }
+    const geo = new THREE.BufferGeometry();
+    const pos = new THREE.BufferAttribute(new Float32Array(rn * 3), 3);
+    pos.setUsage(THREE.DynamicDrawUsage);
+    geo.setAttribute('position', pos);
+    geo.setIndex(Array.from(ridx));
+    scatter(pos.array, src, split, rn);
+
+    // per-face colour groups -> one material per Google colour
+    const vcol = [];
+    for (const [c, n] of meta.mesh.colorRuns) for (let i = 0; i < n; i++) vcol.push(c);
+    const mats = [], matIndex = new Map();
+    let start = 0, prev = null;
+    const nf = idx.length / 3;
+    for (let f = 0; f <= nf; f++) {
+        const c = f < nf ? vcol[idx[3 * f]] : null;
+        if (c !== prev) {
+            if (prev !== null) geo.addGroup(start * 3, (f - start) * 3, matIndex.get(prev));
+            if (c !== null && !matIndex.has(c)) {
+                matIndex.set(c, mats.length);
+                const m = meta.kind === 'cloth' ? clothMaterial(c) : jellyMaterial(c);
+                if (meta.kind === 'cloth') {
+                    // stacked sheets lie within a couple of millimetres: bias later (upper) layers
+                    // towards the camera so the lower colours never z-fight through
+                    const k = mats.length;
+                    m.polygonOffsetFactor = 1 - 1.5 * k; m.polygonOffsetUnits = 1 - 6 * k;
+                }
+                mats.push(m);
+            }
+            start = f; prev = c;
+        }
+    }
+    // UVs from the first frame (cloth starts flat: use its xz layout)
+    const uv = new Float32Array(rn * 2);
+    for (let i = 0; i < rn; i++) {
+        const x = pos.array[3 * i], y = pos.array[3 * i + 1], z = pos.array[3 * i + 2];
+        if (meta.kind === 'cloth') { uv[2 * i] = x * 2.2; uv[2 * i + 1] = z * 2.2; }
+        else { uv[2 * i] = x * 4 + z * 4; uv[2 * i + 1] = y * 4; }
+    }
+    geo.setAttribute('uv', new THREE.BufferAttribute(uv, 2));
+    geo.computeVertexNormals();
+
+    const mesh = new THREE.Mesh(geo, mats);
+    mesh.castShadow = true; mesh.receiveShadow = true;
+    mesh.frustumCulled = false;
+    root.add(mesh);
+    const wire = new THREE.Mesh(geo, wireMat);
+    wire.visible = showMesh; wire.frustumCulled = false;
+    root.add(wire);
+
+    // kinematic bodies
+    const bodies = [];
+    let offset = nv;
+    for (const b of meta.bodies) {
+        const g = new THREE.BufferGeometry();
+        const arr = new Float32Array(b.numVerts * 3);
+        if (b.static) {
+            for (let i = 0; i < b.numVerts * 3; i++) arr[i] = dq[i % 3][0] + b.positions[i] * dq[i % 3][1];
+        } else {
+            writeFrame(arr, meta, 0, 0, offset, b.numVerts, dq);
+        }
+        const attr = new THREE.BufferAttribute(arr, 3); attr.setUsage(THREE.DynamicDrawUsage);
+        g.setAttribute('position', attr);
+        g.setIndex(b.indices);
+        // spherical UVs about the body centre (the spinning ball)
+        const c = new THREE.Vector3();
+        for (let i = 0; i < b.numVerts; i++) c.add(new THREE.Vector3(arr[3 * i], arr[3 * i + 1], arr[3 * i + 2]));
+        c.divideScalar(b.numVerts);
+        const uvb = new Float32Array(b.numVerts * 2);
+        for (let i = 0; i < b.numVerts; i++) {
+            const dx = arr[3 * i] - c.x, dy = arr[3 * i + 1] - c.y, dz = arr[3 * i + 2] - c.z;
+            const r = Math.hypot(dx, dy, dz) || 1;
+            uvb[2 * i] = 0.5 + Math.atan2(dz, dx) / (2 * Math.PI);
+            uvb[2 * i + 1] = 0.5 + Math.asin(dy / r) / Math.PI;
+        }
+        g.setAttribute('uv', new THREE.BufferAttribute(uvb, 2));
+        g.computeVertexNormals();
+        const m = new THREE.Mesh(g, b.name === 'ball'
+            ? new THREE.MeshPhysicalMaterial({ color: 0xffffff, map: BALL_TEX, roughness: 0.18, clearcoat: 1, clearcoatRoughness: 0.08 })
+            : new THREE.MeshPhysicalMaterial({ color: b.color, roughness: 0.28, clearcoat: 0.8, clearcoatRoughness: 0.12 }));
+        if (b.name !== 'ball') { g.deleteAttribute('normal'); const ng = g.toNonIndexed(); ng.computeVertexNormals(); m.geometry = ng; }
+        m.castShadow = true; m.receiveShadow = true; m.frustumCulled = false;
+        root.add(m);
+        bodies.push({ meta: b, geo: g, offset: b.static ? -1 : offset });
+        if (!b.static) offset += b.numVerts;
+    }
+    return { meta, geo, mesh, wire, bodies, dq, src, split, rn };
+}
+
+function scatter(out, src, split, n) {
+    if (!split) { out.set(src); return; }
+    for (let i = 0; i < n; i++) {
+        const j = split[i] * 3;
+        out[3 * i] = src[j]; out[3 * i + 1] = src[j + 1]; out[3 * i + 2] = src[j + 2];
+    }
+}
+
+// position for fractional frame f = f0 + w: linear blend of two baked frames
+function writeFrame(out, meta, f0, w, vOffset, count, dq) {
+    const q = meta.frames, per = meta.perFrame;
+    const f1 = Math.min(f0 + 1, meta.numFrames - 1);
+    const a0 = f0 * per + vOffset * 3, a1 = f1 * per + vOffset * 3;
+    const ox = dq[0][0], sx = dq[0][1], oy = dq[1][0], sy = dq[1][1], oz = dq[2][0], sz = dq[2][1];
+    for (let i = 0, n = count * 3; i < n; i += 3) {
+        const x = q[a0 + i] + (q[a1 + i] - q[a0 + i]) * w;
+        const y = q[a0 + i + 1] + (q[a1 + i + 1] - q[a0 + i + 1]) * w;
+        const z = q[a0 + i + 2] + (q[a1 + i + 2] - q[a0 + i + 2]) * w;
+        out[i] = ox + x * sx; out[i + 1] = oy + y * sy; out[i + 2] = oz + z * sz;
+    }
+}
+
+function showFrame(ft) {
+    if (!current) return;
+    const { meta, geo, bodies, dq } = current;
+    const f0 = Math.min(Math.floor(ft), meta.numFrames - 1), w = Math.min(ft - f0, 1);
+    const { src, split, rn } = current;
+    if (split) {
+        writeFrame(src, meta, f0, w, 0, meta.mesh.numVerts, dq);
+        scatter(geo.attributes.position.array, src, split, rn);
+    } else {
+        writeFrame(geo.attributes.position.array, meta, f0, w, 0, meta.mesh.numVerts, dq);
+    }
+    geo.attributes.position.needsUpdate = true;
+    geo.computeVertexNormals();
+    for (const b of bodies) {
+        if (b.offset < 0) continue;
+        writeFrame(b.geo.attributes.position.array, meta, f0, w, b.offset, b.meta.numVerts, dq);
+        b.geo.attributes.position.needsUpdate = true;
+        b.geo.computeVertexNormals();
+    }
+}
+
+// ------------------------------------------------------------------ UI wiring
+const tabs = document.getElementById('sceneTabs');
+const tabButtons = SCENES.map((s, i) => {
+    const b = document.createElement('button');
+    b.setAttribute('role', 'tab');
+    b.innerHTML = `<span class="ms">${s.icon}</span><span class="lbl"></span>`;
+    b.addEventListener('click', () => selectScene(i));
+    tabs.appendChild(b);
+    return b;
+});
+const $ = (id) => document.getElementById(id);
+let sceneIndex = Math.max(0, SCENES.findIndex(s => s.id === new URLSearchParams(location.search).get('scene')));
+let playing = !matchMedia('(prefers-reduced-motion: reduce)').matches;
+let speed = 1, frameT = 0, dragging = false;
+const speeds = [1, 0.5, 0.25, 2];
+
+function renderCopy() {
+    document.documentElement.lang = lang;
+    $('btnLang').textContent = lang === 'zh' ? 'EN' : '中';
+    SCENES.forEach((s, i) => {
+        tabButtons[i].querySelector('.lbl').innerHTML = innerWidth <= 760 ? t(s.tab) : t(s.tabLong);
+        tabButtons[i].classList.toggle('on', i === sceneIndex);
+        tabButtons[i].setAttribute('aria-selected', i === sceneIndex);
+    });
+    document.querySelectorAll('[data-i18n]').forEach(el => el.innerHTML = t(I18N[el.dataset.i18n]));
+    const s = SCENES[sceneIndex];
+    $('capTitle').textContent = t(s.title);
+    $('capText').textContent = t(s.text);
+    $('capCite').innerHTML = t(I18N.cite);
+    $('loaderText').textContent = t(I18N.loading);
+    if (current) {
+        const m = current.meta;
+        $('capStats').innerHTML = [
+            `<span class="stat"><b>${m.mesh.numVerts.toLocaleString()}</b> ${t(I18N.verts)}</span>`,
+            `<span class="stat"><b>${(m.mesh.indices.length / 3).toLocaleString()}</b> ${t(I18N.tris)}</span>`,
+            `<span class="stat"><b>${m.numFrames}</b> ${t(I18N.frames)} @ ${m.fps}fps</span>`,
+        ].join('');
+        $('capSwatches').innerHTML = m.mesh.groups.map(g => `<i style="background:${g.color}"></i>`).join('');
+    }
+}
+
+let loadToken = 0;
+async function selectScene(i) {
+    sceneIndex = i;
+    const token = ++loadToken;
+    const url = new URL(location.href); url.searchParams.set('scene', SCENES[i].id);
+    history.replaceState(null, '', url);
+    renderCopy();
+    $('loader').style.opacity = 1;
+    const meta = await loadScene(SCENES[i].id);
+    if (token !== loadToken) return;
+    current = buildObjects(meta);
+    $('loader').style.opacity = 0;
+    const cam = SCENES[i].camera || meta.camera;
+    if (cam) {
+        controls.target.set(...cam.target);
+        camera.position.set(...cam.position);
+        fitCamera();
+    }
+    frameT = 0;
+    showFrame(0);
+    renderCopy();
+    // preload the other scene in the background
+    SCENES.forEach((s, k) => { if (k !== i) loadScene(s.id).catch(() => {}); });
+}
+
+function fitCamera() {
+    // keep the whole stage in view on narrow / portrait screens
+    const aspect = innerWidth / innerHeight;
+    const dir = camera.position.clone().sub(controls.target);
+    const c = SCENES[sceneIndex].camera;
+    const base = c ? new THREE.Vector3(...c.position).sub(new THREE.Vector3(...c.target)).length() : dir.length();
+    const k = aspect < 1 ? Math.min(1.9, 1 / aspect * 0.95) : 1;
+    camera.position.copy(controls.target).add(dir.setLength(base * k));
+}
+
+function setPlaying(p) {
+    playing = p;
+    $('btnPlay').querySelector('.ms').textContent = playing ? 'pause' : 'play_arrow';
+}
+$('btnPlay').addEventListener('click', () => {
+    if (!playing && current && frameT >= current.meta.numFrames - 1) frameT = 0;
+    setPlaying(!playing);
+});
+$('btnSpeed').addEventListener('click', () => {
+    speed = speeds[(speeds.indexOf(speed) + 1) % speeds.length];
+    $('btnSpeed').lastElementChild.textContent = speed + '×';
+    $('btnSpeed').classList.toggle('on', speed !== 1);
+});
+$('btnMesh').addEventListener('click', () => {
+    showMesh = !showMesh;
+    $('btnMesh').classList.toggle('on', showMesh);
+    if (current) current.wire.visible = showMesh;
+});
+$('btnOrbit').addEventListener('click', () => {
+    controls.autoRotate = !controls.autoRotate;
+    $('btnOrbit').classList.toggle('on', controls.autoRotate);
+});
+$('btnLang').addEventListener('click', () => {
+    lang = lang === 'zh' ? 'en' : 'zh';
+    localStorage.setItem('lang', lang);
+    renderCopy();
+});
+function applyTheme() {
+    const dark = document.documentElement.dataset.theme === 'dark';
+    $('btnTheme').querySelector('.ms').textContent = dark ? 'light_mode' : 'dark_mode';
+    stageMat.color.set(dark ? 0x2a2c31 : 0xffffff);
+    shadowCatcher.material.opacity = dark ? 0.45 : 0.22;
+    hemi.intensity = dark ? 0.35 : 0.55;
+    scene.environmentIntensity = dark ? 0.6 : 0.85;
+    wireMat.color.set(dark ? 0xe8eaed : 0x202124);
+}
+$('btnTheme').addEventListener('click', () => {
+    const dark = document.documentElement.dataset.theme !== 'dark';
+    document.documentElement.dataset.theme = dark ? 'dark' : 'light';
+    localStorage.setItem('theme', dark ? 'dark' : 'light');
+    applyTheme();
+});
+const scrub = $('scrub');
+scrub.addEventListener('input', () => {
+    if (!current) return;
+    dragging = true;
+    frameT = scrub.value / 1000 * (current.meta.numFrames - 1);
+});
+scrub.addEventListener('change', () => { dragging = false; });
+addEventListener('keydown', (e) => {
+    if (e.target.tagName === 'INPUT' && e.key !== ' ') return;
+    if (e.key === ' ') { e.preventDefault(); $('btnPlay').click(); }
+    else if (e.key === 'ArrowRight' && current) { frameT = Math.min(frameT + 1, current.meta.numFrames - 1); }
+    else if (e.key === 'ArrowLeft') { frameT = Math.max(frameT - 1, 0); }
+});
+if (innerWidth <= 760) $('caption').classList.add('collapsed');
+$('caption').addEventListener('click', () => { if (innerWidth <= 760) $('caption').classList.toggle('collapsed'); });
+
+function applyViewOffset() {
+    // on wide screens, centre the stage in the space right of the caption card
+    const W = innerWidth, H = innerHeight;
+    camera.aspect = W / H;
+    if (W > 760 && !document.body.classList.contains('capture')) camera.setViewOffset(W, H, -Math.min(170, W * 0.12), 0, W, H);
+    else camera.clearViewOffset();
+    camera.updateProjectionMatrix();
+}
+addEventListener('resize', () => {
+    renderer.setSize(innerWidth, innerHeight);
+    applyViewOffset();
+    renderCopy();
+});
+
+// ------------------------------------------------------------------ main loop
+const clock = new THREE.Clock();
+let holdEnd = 0;
+function tick() {
+    const dt = Math.min(clock.getDelta(), 0.1);
+    if (current && playing && !dragging) {
+        const last = current.meta.numFrames - 1;
+        if (frameT >= last) {
+            holdEnd += dt;
+            if (holdEnd > 1.6) { frameT = 0; holdEnd = 0; }   // pause on the final pose, then loop
+        } else {
+            frameT = Math.min(frameT + dt * current.meta.fps * speed, last);
+        }
+    }
+    if (current) {
+        showFrame(frameT);
+        const total = (current.meta.numFrames - 1) / current.meta.fps;
+        const now = frameT / current.meta.fps;
+        $('time').textContent = `${now.toFixed(2)} / ${total.toFixed(2)} s`;
+        const frac = frameT / (current.meta.numFrames - 1);
+        if (!dragging) scrub.value = Math.round(frac * 1000);
+        const fill = $('scrubFill');
+        fill.style.width = (frac * 100) + '%';
+        fill.style.setProperty('--full', $('scrubTrack').clientWidth + 'px');
+    }
+    controls.update(dt);
+    renderer.render(scene, camera);
+    requestAnimationFrame(tick);
+}
+
+// capture mode (?capture=1): no UI chrome, frames driven by window.nedo.setFrame (used for card previews)
+const CAPTURE = new URLSearchParams(location.search).has('capture');
+if (CAPTURE) {
+    document.body.classList.add('capture');
+    controls.autoRotate = false;
+    playing = false;
+    window.nedo = {
+        ready: () => !!current,
+        frames: () => current ? current.meta.numFrames : 0,
+        setFrame: (f, azimuth = 0, zoom = 1) => {
+            frameT = f;
+            showFrame(f);
+            const c = SCENES[sceneIndex].camera, tgt = new THREE.Vector3(...c.target);
+            const off = new THREE.Vector3(...c.position).sub(tgt);
+            off.applyAxisAngle(new THREE.Vector3(0, 1, 0), azimuth).multiplyScalar(zoom);
+            camera.position.copy(tgt).add(off);
+            controls.target.copy(tgt);
+            camera.lookAt(tgt);
+            renderer.render(scene, camera);
+        },
+    };
+}
+const hideHint = () => { $('hint').style.opacity = 0; };
+setTimeout(hideHint, 7000);
+canvas.addEventListener('pointerdown', hideHint, { once: true });
+applyTheme();
+applyViewOffset();
+setPlaying(playing);
+renderCopy();
+selectScene(sceneIndex).catch(err => {
+    $('loaderText').textContent = 'Failed to load: ' + err.message;
+    console.error(err);
+});
+tick();
+</script>
+</body>
+</html>
