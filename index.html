@@ -11,10 +11,11 @@
 <link href="https://fonts.googleapis.com/css2?family=Google+Sans:wght@400;500;700&family=Google+Sans+Text:wght@400;500&family=Roboto+Mono:wght@400;500&family=Material+Symbols+Rounded:opsz,wght,FILL,GRAD@20..24,400,0..1,0&display=swap" rel="stylesheet">
 <script>
     (function () {
-        var t = localStorage.getItem('theme');
+        var get = function (k) { try { return localStorage.getItem(k); } catch (e) { return null; } };
+        var t = get('theme');
         if (!t) t = matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light';
         document.documentElement.dataset.theme = t;
-        document.documentElement.lang = (localStorage.getItem('lang') === 'zh') ? 'zh' : 'en';
+        document.documentElement.lang = (get('lang') === 'zh') ? 'zh' : 'en';
     })();
 </script>
 <style>
@@ -425,8 +426,11 @@ const wireMat = new THREE.MeshBasicMaterial({ color: 0x202124, wireframe: true, 
 // ------------------------------------------------------------------ data loading
 async function gunzip(resp) {
     if (!resp.ok) throw new Error(resp.status + ' ' + resp.url);
+    const raw = await resp.arrayBuffer();
+    const b = new Uint8Array(raw, 0, 2);
+    if (b[0] !== 0x1f || b[1] !== 0x8b) return raw;   // host already decoded it
     const ds = new DecompressionStream('gzip');
-    return new Response(resp.body.pipeThrough(ds)).arrayBuffer();
+    return new Response(new Blob([raw]).stream().pipeThrough(ds)).arrayBuffer();
 }
 const cache = new Map();
 async function loadScene(id) {
@@ -642,7 +646,7 @@ const tabButtons = SCENES.map((s, i) => {
     return b;
 });
 const $ = (id) => document.getElementById(id);
-let sceneIndex = Math.max(0, SCENES.findIndex(s => s.id === new URLSearchParams(location.search).get('scene')));
+let sceneIndex = Math.max(0, SCENES.findIndex(s => s.id === (new URLSearchParams(location.search).get('scene') || location.hash.slice(1))));
 let playing = !matchMedia('(prefers-reduced-motion: reduce)').matches;
 let speed = 1, frameT = 0, dragging = false;
 const speeds = [1, 0.5, 0.25, 2];
@@ -676,8 +680,7 @@ let loadToken = 0;
 async function selectScene(i) {
     sceneIndex = i;
     const token = ++loadToken;
-    const url = new URL(location.href); url.searchParams.set('scene', SCENES[i].id);
-    history.replaceState(null, '', url);
+    try { const url = new URL(location.href); url.searchParams.set('scene', SCENES[i].id); history.replaceState(null, '', url); } catch (e) {}
     renderCopy();
     $('loader').style.opacity = 1;
     const meta = await loadScene(SCENES[i].id);
@@ -732,7 +735,7 @@ $('btnOrbit').addEventListener('click', () => {
 });
 $('btnLang').addEventListener('click', () => {
     lang = lang === 'zh' ? 'en' : 'zh';
-    localStorage.setItem('lang', lang);
+    try { localStorage.setItem('lang', lang); } catch (e) {}
     renderCopy();
 });
 function applyTheme() {
@@ -747,7 +750,7 @@ function applyTheme() {
 $('btnTheme').addEventListener('click', () => {
     const dark = document.documentElement.dataset.theme !== 'dark';
     document.documentElement.dataset.theme = dark ? 'dark' : 'light';
-    localStorage.setItem('theme', dark ? 'dark' : 'light');
+    try { localStorage.setItem('theme', dark ? 'dark' : 'light'); } catch (e) {}
     applyTheme();
 });
 const scrub = $('scrub');
