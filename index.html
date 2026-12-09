@@ -166,6 +166,31 @@
     .chip:hover { color: var(--on-surface); background: var(--outline); }
     .chip.on { background: var(--chip-on); color: var(--chip-on-fg); border-color: transparent; }
 
+    /* ---------------------------------------------------------------- live mode */
+    #btnLive {
+        border: 2px solid transparent; height: 34px; padding: 0 12px 0 10px; border-radius: 999px; color: var(--on-surface);
+        background: linear-gradient(var(--surface-strong), var(--surface-strong)) padding-box,
+                    linear-gradient(90deg, var(--blue), var(--red), var(--yellow), var(--green)) border-box;
+        font-weight: 500;
+    }
+    #btnLive:hover { box-shadow: 0 2px 10px rgba(66,133,244,.35); }
+    #btnLive.on { background: linear-gradient(var(--blue), var(--blue)) padding-box,
+                    linear-gradient(90deg, var(--blue), var(--red), var(--yellow), var(--green)) border-box; color: #fff; }
+    #btnReset { display: none; }
+    body.live #btnReset { display: flex; }
+    body.live #scrubWrap { display: none; }
+    #liveInfo { display: none; flex: 1; min-width: 0; font-size: 12.5px; color: var(--on-surface-variant);
+                white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+    body.live #liveInfo { display: block; }
+    #time .dot { display: inline-block; width: 8px; height: 8px; border-radius: 50%; background: var(--red);
+                 margin-right: 6px; vertical-align: 1px; animation: pulse 1.4s ease-in-out infinite; }
+    @keyframes pulse { 50% { opacity: .35; } }
+    #capLive { display: none; margin-top: 10px; padding: 9px 11px; border-radius: 12px; font-size: 12.5px; line-height: 1.45;
+               background: var(--chip-on); color: var(--chip-on-fg); }
+    body.live #capLive { display: block; }
+    canvas#view.can-grab { cursor: grab; }
+    canvas#view.grabbing { cursor: grabbing; }
+
     /* ---------------------------------------------------------------- loader */
     #loader { position: fixed; inset: 0; display: grid; place-items: center; z-index: 3; pointer-events: none; transition: opacity .4s; }
     #loader .dots { display: flex; gap: 10px; }
@@ -191,12 +216,16 @@
         #time { display: none; }
         .chip .lbl { display: none; }
         .chip { padding: 0 7px; }
+        body.live #capLive { display: none; }
         .seg button { padding: 8px 11px; }
     }
     @media (max-width: 480px) {
         #brand { display: none; }
         .seg button:not(.on) .lbl { display: none; }
         #topbar { gap: 2px; }
+        #btnSpeed { display: none; }
+        body.live #liveInfo { display: none; }
+        body.live #player { justify-content: space-between; }
     }
 </style>
 </head>
@@ -218,6 +247,7 @@
     <div class="swatches" id="capSwatches"></div>
     <div class="stats" id="capStats"></div>
     <p class="cite" id="capCite"></p>
+    <p id="capLive"></p>
 </div>
 <div id="hint" class="glass"><span class="ms">3d_rotation</span><span data-i18n="hint"></span></div>
 
@@ -230,9 +260,12 @@
         <div id="scrubTrack"><div id="scrubFill"></div></div>
         <input id="scrub" type="range" min="0" max="1000" value="0" step="1" aria-label="Timeline">
     </div>
+    <span id="liveInfo"></span>
+    <button class="chip" id="btnReset" title="Restart from the frame you left"><span class="ms">restart_alt</span><span class="lbl" data-i18n="reset"></span></button>
     <button class="chip" id="btnSpeed" title="Playback speed"><span class="ms">speed</span><span>1×</span></button>
     <button class="chip" id="btnMesh" title="Show the simulation mesh"><span class="ms">grid_4x4</span><span class="lbl" data-i18n="mesh"></span></button>
     <button class="chip on" id="btnOrbit" title="Auto-orbit camera"><span class="ms">360</span><span class="lbl" data-i18n="orbit"></span></button>
+    <button class="chip" id="btnLive" title="Drag things around with a real-time solver"><span class="ms">pan_tool</span><span id="liveLbl"></span></button>
 </div>
 
 <script type="importmap">
@@ -247,6 +280,7 @@
 import * as THREE from 'three';
 import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
 import { RoomEnvironment } from 'three/addons/environments/RoomEnvironment.js';
+import { LiveSim } from './live.js';
 
 // ------------------------------------------------------------------ copy
 const SCENES = [
@@ -286,6 +320,16 @@ const I18N = {
     verts: { en: 'verts', zh: '顶点' },
     tris: { en: 'tris', zh: '三角形' },
     frames: { en: 'frames', zh: '帧' },
+    live: { en: 'Play with it', zh: '上手玩' },
+    liveExit: { en: 'Back to NeDO', zh: '回到回放' },
+    reset: { en: 'Reset', zh: '重置' },
+    liveCloth: { en: 'Grab the cloth and pull · drag empty space to orbit', zh: '抓住布料拖拽 · 拖空白处旋转视角' },
+    liveJelly: { en: 'Grab a letter and fling it · drag empty space to orbit', zh: '抓住字母甩出去 · 拖空白处旋转视角' },
+    liveNote: {
+        en: 'Live mode: starting from the frame you were on, a small XPBD solver keeps simulating in your browser so you can drag things around. It is a fast real-time approximation; the timeline playback is the NeDO solve.',
+        zh: '上手玩模式：从你所在的那一帧开始，浏览器里的一个小型 XPBD 实时求解器接着往下算，你可以随手拖拽。它是快速的实时近似；时间轴回放才是 NeDO 的求解结果。',
+    },
+    liveTag: { en: 'LIVE', zh: '实时' },
     cite: {
         en: 'Solver: <a href="https://zhoujingyu.com/nedo/" target="_blank" rel="noopener">NeDO</a> — Neural Deformable Optimizer (Zhou, Zhou, Cao, Macklin &amp; Chen, 2026), its released 110K-parameter checkpoint, run offline and replayed here.',
         zh: '求解器：<a href="https://zhoujingyu.com/nedo/" target="_blank" rel="noopener">NeDO</a> — Neural Deformable Optimizer（Zhou, Zhou, Cao, Macklin &amp; Chen, 2026），用的是官方发布的 11 万参数权重，离线算好后在这里回放。',
@@ -579,7 +623,7 @@ function buildObjects(meta) {
         if (b.name !== 'ball') { g.deleteAttribute('normal'); const ng = g.toNonIndexed(); ng.computeVertexNormals(); m.geometry = ng; }
         m.castShadow = true; m.receiveShadow = true; m.frustumCulled = false;
         root.add(m);
-        bodies.push({ meta: b, geo: g, offset: b.static ? -1 : offset });
+        bodies.push({ meta: b, geo: g, mesh: m, offset: b.static ? -1 : offset });
         if (!b.static) offset += b.numVerts;
     }
     return { meta, geo, mesh, wire, bodies, dq, src, split, rn, shell };
@@ -609,15 +653,24 @@ function writeFrame(out, meta, f0, w, vOffset, count, dq) {
 
 function showFrame(ft) {
     if (!current) return;
-    const { meta, geo, bodies, dq } = current;
+    const { meta, bodies, dq, src } = current;
     const f0 = Math.min(Math.floor(ft), meta.numFrames - 1), w = Math.min(ft - f0, 1);
-    const { src, split, rn } = current;
-    if (split) {
-        writeFrame(src, meta, f0, w, 0, meta.mesh.numVerts, dq);
-        scatter(geo.attributes.position.array, src, split, rn);
-    } else {
-        writeFrame(geo.attributes.position.array, meta, f0, w, 0, meta.mesh.numVerts, dq);
+    writeFrame(src, meta, f0, w, 0, meta.mesh.numVerts, dq);
+    present(src);
+    for (const b of bodies) {
+        if (b.offset < 0) continue;
+        writeFrame(b.geo.attributes.position.array, meta, f0, w, b.offset, b.meta.numVerts, dq);
+        b.geo.attributes.position.needsUpdate = true;
+        b.geo.computeVertexNormals();
     }
+}
+
+// push simulation-order surface positions (baked or live) into the render mesh
+function present(pos) {
+    const { geo, split, rn } = current;
+    const out = geo.attributes.position.array;
+    if (split) scatter(out, pos, split, rn);
+    else out.set(pos.subarray(0, out.length));
     geo.attributes.position.needsUpdate = true;
     geo.computeVertexNormals();
     if (current.shell) {
@@ -626,12 +679,6 @@ function showFrame(ft) {
             const d = sh[i];
             p[3 * i] += nrm[3 * i] * d; p[3 * i + 1] += nrm[3 * i + 1] * d; p[3 * i + 2] += nrm[3 * i + 2] * d;
         }
-    }
-    for (const b of bodies) {
-        if (b.offset < 0) continue;
-        writeFrame(b.geo.attributes.position.array, meta, f0, w, b.offset, b.meta.numVerts, dq);
-        b.geo.attributes.position.needsUpdate = true;
-        b.geo.computeVertexNormals();
     }
 }
 
@@ -665,6 +712,12 @@ function renderCopy() {
     $('capText').textContent = t(s.text);
     $('capCite').innerHTML = t(I18N.cite);
     $('loaderText').textContent = t(I18N.loading);
+    $('liveLbl').textContent = t(liveOn ? I18N.liveExit : I18N.live);
+    $('capLive').textContent = t(I18N.liveNote);
+    const liveHint = t(SCENES[sceneIndex].id === 'jelly_google' ? I18N.liveJelly : I18N.liveCloth);
+    $('liveInfo').textContent = liveHint;
+    document.querySelector('#hint [data-i18n]').textContent = liveOn ? liveHint : t(I18N.hint);
+    $('hint').querySelector('.ms').textContent = liveOn ? 'pan_tool' : '3d_rotation';
     if (current) {
         const m = current.meta;
         $('capStats').innerHTML = [
@@ -678,6 +731,7 @@ function renderCopy() {
 
 let loadToken = 0;
 async function selectScene(i) {
+    if (liveOn) exitLive(false);
     sceneIndex = i;
     const token = ++loadToken;
     try { const url = new URL(location.href); url.searchParams.set('scene', SCENES[i].id); history.replaceState(null, '', url); } catch (e) {}
@@ -687,6 +741,7 @@ async function selectScene(i) {
     if (token !== loadToken) return;
     current = buildObjects(meta);
     window.nedoCurrent = current;
+    window.nedoCamera = camera;
     $('loader').style.opacity = 0;
     const cam = SCENES[i].camera || meta.camera;
     if (cam) {
@@ -713,9 +768,10 @@ function fitCamera() {
 
 function setPlaying(p) {
     playing = p;
-    $('btnPlay').querySelector('.ms').textContent = playing ? 'pause' : 'play_arrow';
+    $('btnPlay').querySelector('.ms').textContent = (liveOn ? !livePaused : playing) ? 'pause' : 'play_arrow';
 }
 $('btnPlay').addEventListener('click', () => {
+    if (liveOn) { livePaused = !livePaused; setPlaying(playing); return; }
     if (!playing && current && frameT >= current.meta.numFrames - 1) frameT = 0;
     setPlaying(!playing);
 });
@@ -763,6 +819,7 @@ scrub.addEventListener('change', () => { dragging = false; });
 addEventListener('keydown', (e) => {
     if (e.target.tagName === 'INPUT' && e.key !== ' ') return;
     if (e.key === ' ') { e.preventDefault(); $('btnPlay').click(); }
+    else if (liveOn) return;
     else if (e.key === 'ArrowRight' && current) { frameT = Math.min(frameT + 1, current.meta.numFrames - 1); }
     else if (e.key === 'ArrowLeft') { frameT = Math.max(frameT - 1, 0); }
 });
@@ -783,6 +840,157 @@ addEventListener('resize', () => {
     renderCopy();
 });
 
+// ------------------------------------------------------------------ live mode (drag with a real-time solver)
+let liveOn = false, livePaused = false, liveEntry = null, orbitBefore = true, liveBusy = false;
+const simCache = new Map();
+function loadSim(id) {
+    if (!simCache.has(id)) simCache.set(id, fetch(`./data/${id}/sim.json`).then(r => { if (!r.ok) throw new Error(r.status + ' ' + r.url); return r.json(); }));
+    return simCache.get(id);
+}
+function components(tris, n) {
+    // connected pieces of the surface mesh (each cloth sheet / curtain panel)
+    const parent = Int32Array.from({ length: n }, (_, i) => i);
+    const find = (a) => { while (parent[a] !== a) a = parent[a] = parent[parent[a]]; return a; };
+    for (let f = 0; f < tris.length; f += 3) {
+        const a = find(tris[f]), b = find(tris[f + 1]), c = find(tris[f + 2]);
+        parent[b] = a; parent[find(c)] = a;
+    }
+    const id = new Map(), comp = new Int32Array(n);
+    for (let i = 0; i < n; i++) { const r = find(i); if (!id.has(r)) id.set(r, id.size); comp[i] = id.get(r); }
+    return comp;
+}
+async function buildLive(cur) {
+    const data = await loadSim(SCENES[sceneIndex].id);
+    const meta = cur.meta, nv = meta.mesh.numVerts;
+    let rest, comp;
+    if (data.kind === 'tet') { rest = Float32Array.from(data.rest); comp = Int32Array.from(data.comp); }
+    else { rest = new Float32Array(nv * 3); writeFrame(rest, meta, 0, 0, 0, nv, cur.dq); comp = components(meta.mesh.indices, nv); }
+    return new LiveSim({ kind: data.kind, rest, numSurface: nv, tris: meta.mesh.indices, tets: data.tets, comp,
+                         pins: data.pins, colliders: data.colliders, params: data.params });
+}
+async function enterLive() {
+    if (!current || liveOn || liveBusy) return;
+    const cur = current;
+    liveBusy = true;
+    try { if (!cur.live) cur.live = await buildLive(cur); }
+    finally { liveBusy = false; }
+    if (cur !== current) return;
+    // start from exactly what is on screen, moving the way the playback was moving
+    const meta = cur.meta, nv = meta.mesh.numVerts, last = meta.numFrames - 1;
+    const f0 = Math.min(Math.floor(frameT), last), w = Math.min(frameT - f0, 1);
+    const pos = new Float32Array(nv * 3), a = new Float32Array(nv * 3), b = new Float32Array(nv * 3);
+    writeFrame(pos, meta, f0, w, 0, nv, cur.dq);
+    const fa = f0 < last ? f0 : f0 - 1;
+    writeFrame(a, meta, fa, 0, 0, nv, cur.dq); writeFrame(b, meta, fa + 1, 0, 0, nv, cur.dq);
+    const vel = new Float32Array(nv * 3);
+    for (let i = 0; i < vel.length; i++) vel[i] = (b[i] - a[i]) * meta.fps;
+    liveEntry = { pos, vel };
+    cur.live.start(pos, vel);
+    liveOn = true; livePaused = false;
+    orbitBefore = controls.autoRotate;
+    controls.autoRotate = false; $('btnOrbit').classList.remove('on');
+    document.body.classList.add('live');
+    $('btnLive').classList.add('on');
+    $('hint').style.opacity = 1;
+    clearTimeout(enterLive.timer);
+    enterLive.timer = setTimeout(hideHint, 6000);
+    setPlaying(playing);
+    renderCopy();
+}
+function exitLive(redraw = true) {
+    if (!liveOn) return;
+    endGrab();
+    liveOn = false;
+    controls.autoRotate = orbitBefore; $('btnOrbit').classList.toggle('on', orbitBefore);
+    document.body.classList.remove('live');
+    $('btnLive').classList.remove('on');
+    canvas.classList.remove('can-grab');
+    setPlaying(playing);
+    renderCopy();
+    if (redraw) showFrame(frameT);
+}
+$('btnLive').addEventListener('click', () => {
+    if (liveOn) exitLive();
+    else enterLive().catch(err => { console.error(err); liveBusy = false; });
+});
+$('btnReset').addEventListener('click', () => {
+    if (liveOn && current?.live && liveEntry) { endGrab(); current.live.start(liveEntry.pos, liveEntry.vel); }
+});
+
+// picking + dragging. Listen on window in the capture phase so a press on the body never reaches
+// OrbitControls, while a press on empty space still orbits as usual.
+const raycaster = new THREE.Raycaster();
+const ndc = new THREE.Vector2();
+const dragPlane = new THREE.Plane();
+const tmpV = new THREE.Vector3();
+let grabPointer = null, hoverEvent = null;
+const marker = new THREE.Group();
+const markerTarget = new THREE.Mesh(new THREE.SphereGeometry(0.011, 20, 12), new THREE.MeshBasicMaterial({ color: 0x4285F4, depthTest: false, transparent: true }));
+const markerPatch = new THREE.Mesh(new THREE.SphereGeometry(0.007, 16, 10), new THREE.MeshBasicMaterial({ color: 0xffffff, depthTest: false, transparent: true }));
+const bandGeo = new THREE.BufferGeometry().setAttribute('position', new THREE.BufferAttribute(new Float32Array(6), 3));
+const band = new THREE.Line(bandGeo, new THREE.LineBasicMaterial({ color: 0x4285F4, depthTest: false, transparent: true, opacity: 0.9 }));
+for (const o of [band, markerPatch, markerTarget]) { o.renderOrder = 10; o.frustumCulled = false; marker.add(o); }
+marker.visible = false;
+scene.add(marker);
+
+function pick(e) {
+    const r = canvas.getBoundingClientRect();
+    ndc.set((e.clientX - r.left) / r.width * 2 - 1, -(e.clientY - r.top) / r.height * 2 + 1);
+    raycaster.setFromCamera(ndc, camera);
+    if (!current) return null;
+    current.geo.computeBoundingSphere();
+    const hits = raycaster.intersectObjects([current.mesh, ...current.bodies.map(b => b.mesh)], false);
+    return hits.length && hits[0].object === current.mesh ? hits[0] : null;
+}
+function endGrab() {
+    if (grabPointer === null) return;
+    grabPointer = null;
+    current?.live?.grabEnd();
+    marker.visible = false;
+    canvas.classList.remove('grabbing');
+}
+addEventListener('pointerdown', (e) => {
+    if (!liveOn || e.target !== canvas || grabPointer !== null || e.button > 0 || !current?.live) return;
+    const hit = pick(e);
+    if (!hit) return;
+    e.stopImmediatePropagation(); e.preventDefault();
+    // nearest corner of the hit triangle, in simulation numbering
+    const f = hit.face, pos = current.geo.attributes.position;
+    let best = f.a, bd = Infinity;
+    for (const v of [f.a, f.b, f.c]) { const d = tmpV.fromBufferAttribute(pos, v).distanceToSquared(hit.point); if (d < bd) { bd = d; best = v; } }
+    const simV = current.split ? current.split[best] : best;
+    if (!current.live.grabStart(simV, hit.point.toArray())) return;
+    grabPointer = e.pointerId;
+    dragPlane.setFromNormalAndCoplanarPoint(camera.getWorldDirection(tmpV).clone(), hit.point);
+    canvas.classList.add('grabbing');
+    marker.visible = true;
+    hideHint();
+}, { capture: true });
+addEventListener('pointermove', (e) => {
+    if (e.pointerId !== grabPointer) { if (liveOn && e.pointerType === 'mouse' && e.buttons === 0) hoverEvent = e; return; }
+    const r = canvas.getBoundingClientRect();
+    ndc.set((e.clientX - r.left) / r.width * 2 - 1, -(e.clientY - r.top) / r.height * 2 + 1);
+    raycaster.setFromCamera(ndc, camera);
+    if (!raycaster.ray.intersectPlane(dragPlane, tmpV)) return;
+    tmpV.y = Math.max(tmpV.y, 0.01);
+    if (tmpV.length() > 3) tmpV.setLength(3);
+    current.live.grabMove(tmpV.toArray());
+});
+addEventListener('pointerup', (e) => { if (e.pointerId === grabPointer) endGrab(); });
+addEventListener('pointercancel', (e) => { if (e.pointerId === grabPointer) endGrab(); });
+addEventListener('blur', endGrab);
+const grabPt = [0, 0, 0];
+function updateMarker() {
+    const g = current?.live?.grab;
+    if (!g) { marker.visible = false; return; }
+    current.live.grabPoint(grabPt);
+    markerTarget.position.fromArray(g.target);
+    markerPatch.position.fromArray(grabPt);
+    const a = bandGeo.attributes.position.array;
+    a.set(grabPt, 0); a.set(g.target, 3);
+    bandGeo.attributes.position.needsUpdate = true;
+}
+
 // ------------------------------------------------------------------ main loop
 const clock = new THREE.Clock();
 let holdEnd = 0;
@@ -797,7 +1005,13 @@ function tick() {
             frameT = Math.min(frameT + dt * current.meta.fps * speed, last);
         }
     }
-    if (current) {
+    if (current && liveOn && current.live) {
+        if (!livePaused) current.live.step(Math.min(dt, 1 / 30) * speed);
+        present(current.live.x);
+        updateMarker();
+        if (hoverEvent) { canvas.classList.toggle('can-grab', !!pick(hoverEvent)); hoverEvent = null; }
+        $('time').innerHTML = `<span class="dot"></span>${t(I18N.liveTag)} ${current.live.time.toFixed(1)} s`;
+    } else if (current) {
         showFrame(frameT);
         const total = (current.meta.numFrames - 1) / current.meta.fps;
         const now = frameT / current.meta.fps;
