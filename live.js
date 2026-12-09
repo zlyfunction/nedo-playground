@@ -547,13 +547,14 @@ export class LiveSim {
         for (let i = 0; i < cnt; i++) {
             const xi = x[3 * i], yi = x[3 * i + 1], zi = x[3 * i + 2], ci = comp[i];
             const cx = Math.floor(xi * inv), cy = Math.floor(yi * inv), cz = Math.floor(zi * inv);
-            for (let ax = cx - 1; ax <= cx + 1; ax++) {
+            let budget = 400;   // bounded work per particle, even inside a crumpled pile
+            for (let ax = cx - 1; ax <= cx + 1 && budget > 0; ax++) {
                 const hx = Math.imul(ax, 92837111);
                 for (let ay = cy - 1; ay <= cy + 1; ay++) {
                     const hxy = hx ^ Math.imul(ay, 689287499);
                     for (let az = cz - 1; az <= cz + 1; az++) {
                         const k = ((hxy ^ Math.imul(az, 283923481)) >>> 0) % size;
-                        for (let e = st[k], e1 = st[k + 1]; e < e1; e++) {
+                        for (let e = st[k], e1 = st[k + 1]; e < e1 && budget-- > 0; e++) {
                             const j = en[e];
                             if (j <= i) continue;
                             const same = ci === comp[j];
@@ -568,6 +569,7 @@ export class LiveSim {
                                 if (rl < r) rd = rl;
                             }
                             if (2 * np + 2 > pairs.length) {
+                                if (pairs.length >= 2 * 16 * cnt) continue;  // hard cap
                                 const p2 = new Int32Array(pairs.length * 2); p2.set(pairs); this.pairs = pairs = p2;
                                 const r2 = new Float32Array(pr.length * 2); r2.set(pr); this.pairRest = pr = r2;
                             }
@@ -599,14 +601,18 @@ export class LiveSim {
         let m = 0, vt = P.vt;
         for (let v = part; v < this.n; v += 3) {
             const px = x[3 * v], py = x[3 * v + 1], pz = x[3 * v + 2], cv = comp[v];
+            // sheets lying in a pile on the floor fight the floor contact and crumple; the renderer's
+            // per-sheet depth bias keeps their order readable there instead
+            if (py < 0.05) continue;
             const ix = Math.floor(px * inv), iy = Math.floor(py * inv), iz = Math.floor(pz * inv);
-            for (let ax = ix - 1; ax <= ix + 1; ax++) {
+            let budget = 900;
+            for (let ax = ix - 1; ax <= ix + 1 && budget > 0; ax++) {
                 const hx = Math.imul(ax, 92837111);
                 for (let ay = iy - 1; ay <= iy + 1; ay++) {
                     const hxy = hx ^ Math.imul(ay, 689287499);
                     for (let az = iz - 1; az <= iz + 1; az++) {
                         const key = ((hxy ^ Math.imul(az, 283923481)) >>> 0) % size;
-                        for (let e = st[key], e1 = st[key + 1]; e < e1; e++) {
+                        for (let e = st[key], e1 = st[key + 1]; e < e1 && budget-- > 0; e++) {
                             const f = en[e];
                             const qx = px - cx[3 * f], qy = py - cx[3 * f + 1], qz = pz - cx[3 * f + 2];
                             if (qx * qx + qy * qy + qz * qz > reach2) continue;
@@ -621,9 +627,15 @@ export class LiveSim {
                             // sheets follow the stacking order
                             const pk = v * nt + f;
                             let want = sides.get(pk);
+                            // a vertex that is clearly through the sheet stays there: hauling it back
+                            // across a pile of other layers would crumple everything in between
+                            if (want !== undefined && want * d < -2 * r) want = undefined;
                             if (want === undefined) want = stacked && ct !== cv && Math.abs(d) < 0.3 * r ? (cv > ct ? up : -up) : (d >= 0 ? 1 : -1);
                             next.set(pk, want);
-                            if (3 * m + 3 > vt.length) { const g = new Int32Array(vt.length * 2); g.set(vt); P.vt = vt = g; }
+                            if (3 * m + 3 > vt.length) {
+                                if (vt.length >= 3 * 8 * this.n) continue;   // hard cap: never let a pile-up stall the page
+                                const g = new Int32Array(vt.length * 2); g.set(vt); P.vt = vt = g;
+                            }
                             vt[3 * m] = v; vt[3 * m + 1] = f; vt[3 * m + 2] = want; m++;
                         }
                     }
@@ -670,7 +682,7 @@ export class LiveSim {
             nx *= side / nl; ny *= side / nl; nz *= side / nl;
             const qx = x[3 * v] - ax, qy = x[3 * v + 1] - ay, qz = x[3 * v + 2] - az;
             const d = qx * nx + qy * ny + qz * nz;
-            if (d >= r) continue;
+            if (d >= r || d < -2 * this.p.sheetGap) continue;
             // barycentric weights of the projection, clamped into the triangle
             const d00 = e1x * e1x + e1y * e1y + e1z * e1z, d01 = e1x * e2x + e1y * e2y + e1z * e2z, d11 = e2x * e2x + e2y * e2y + e2z * e2z;
             const d20 = qx * e1x + qy * e1y + qz * e1z, d21 = qx * e2x + qy * e2y + qz * e2z;
