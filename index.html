@@ -526,6 +526,14 @@ function buildObjects(meta) {
     geo.setAttribute('uv', new THREE.BufferAttribute(uv, 2));
     geo.computeVertexNormals();
 
+    // Multi-layer cloth: draw sheet k a hair (k × 1.2 mm) out along its normal so the stacking
+    // order always reads correctly, even where two sheets pass within the contact radius.
+    let shell = null;
+    if (meta.kind === 'cloth' && mats.length > 1) {
+        shell = new Float32Array(rn);
+        let k = 0, at = 0;
+        for (const [, n] of meta.mesh.colorRuns) { shell.fill(k * 0.0012, at, at + n); at += n; k++; }
+    }
     const mesh = new THREE.Mesh(geo, mats);
     mesh.castShadow = true; mesh.receiveShadow = true;
     mesh.frustumCulled = false;
@@ -570,7 +578,7 @@ function buildObjects(meta) {
         bodies.push({ meta: b, geo: g, offset: b.static ? -1 : offset });
         if (!b.static) offset += b.numVerts;
     }
-    return { meta, geo, mesh, wire, bodies, dq, src, split, rn };
+    return { meta, geo, mesh, wire, bodies, dq, src, split, rn, shell };
 }
 
 function scatter(out, src, split, n) {
@@ -608,6 +616,13 @@ function showFrame(ft) {
     }
     geo.attributes.position.needsUpdate = true;
     geo.computeVertexNormals();
+    if (current.shell) {
+        const p = geo.attributes.position.array, nrm = geo.attributes.normal.array, sh = current.shell;
+        for (let i = 0; i < rn; i++) {
+            const d = sh[i];
+            p[3 * i] += nrm[3 * i] * d; p[3 * i + 1] += nrm[3 * i + 1] * d; p[3 * i + 2] += nrm[3 * i + 2] * d;
+        }
+    }
     for (const b of bodies) {
         if (b.offset < 0) continue;
         writeFrame(b.geo.attributes.position.array, meta, f0, w, b.offset, b.meta.numVerts, dq);
@@ -668,6 +683,7 @@ async function selectScene(i) {
     const meta = await loadScene(SCENES[i].id);
     if (token !== loadToken) return;
     current = buildObjects(meta);
+    window.nedoCurrent = current;
     $('loader').style.opacity = 0;
     const cam = SCENES[i].camera || meta.camera;
     if (cam) {
@@ -688,7 +704,7 @@ function fitCamera() {
     const dir = camera.position.clone().sub(controls.target);
     const c = SCENES[sceneIndex].camera;
     const base = c ? new THREE.Vector3(...c.position).sub(new THREE.Vector3(...c.target)).length() : dir.length();
-    const k = aspect < 1 ? Math.min(1.9, 1 / aspect * 0.95) : 1;
+    const k = aspect < 1 ? Math.min(2.6, 1 / aspect * 1.05) : 1;
     camera.position.copy(controls.target).add(dir.setLength(base * k));
 }
 
