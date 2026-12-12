@@ -6,6 +6,7 @@
 import { NedoGPU, loadPack } from './nedo-gpu.js';
 
 const PULL_SPEED = 4.0; // fastest motion of the pull target [m/s]: a jump of the pointer does not throw the mesh
+const BATCH_MS = 24;
 const MAX_BATCH = 12; // steps sent to the GPU in one frame at most
 
 let devicePromise = null;
@@ -54,6 +55,7 @@ export class LiveNeDO {
     this.acc = 0;
     this.inFlight = 0;
     this.stepMs = null;
+    this.lastDone = 0;
     this.rate = 1;
     this.rateClock = { wall: performance.now(), sim: 0 };
     this.stats = null;
@@ -109,17 +111,18 @@ export class LiveNeDO {
     this.acc += elapsed;
     const due = Math.floor(this.acc / dt + 1e-6);
     if (due > 0 && this.inFlight < 2) {
-      const count = Math.min(due, MAX_BATCH);
+      // keep one submit around a frame of GPU time, so a slow GPU plays in slow motion instead of lagging
+      const fit = this.stepMs ? Math.max(1, Math.floor(BATCH_MS / this.stepMs)) : 1;
+      const count = Math.min(due, MAX_BATCH, fit);
       const sent = performance.now();
-      const idle = this.inFlight === 0;
       this.sim.step(count);
       this.inFlight++;
       this.device.queue.onSubmittedWorkDone().then(() => {
         this.inFlight--;
-        if (idle) {
-          const ms = (performance.now() - sent) / count;
-          this.stepMs = this.stepMs === null ? ms : 0.85 * this.stepMs + 0.15 * ms;
-        }
+        // the GPU started this batch when it was submitted or when the previous one finished
+        const done = performance.now(), ms = (done - Math.max(sent, this.lastDone)) / count;
+        this.lastDone = done;
+        this.stepMs = this.stepMs === null ? ms : 0.8 * this.stepMs + 0.2 * ms;
       });
       this.acc -= count * dt;
       this.time += count * dt;
