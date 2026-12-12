@@ -176,8 +176,12 @@
     #btnLive:hover { box-shadow: 0 2px 10px rgba(66,133,244,.35); }
     #btnLive.on { background: linear-gradient(var(--blue), var(--blue)) padding-box,
                     linear-gradient(90deg, var(--blue), var(--red), var(--yellow), var(--green)) border-box; color: #fff; }
-    #btnReset { display: none; }
-    body.live #btnReset { display: flex; }
+    #btnReset, #btnIters, #btnDamp { display: none; }
+    body.live #btnReset, body.live.nedo #btnIters, body.live.nedo #btnDamp { display: flex; }
+    body.live.nedo #btnSpeed { display: none; }
+    #liveInfo b { color: var(--on-surface); font-weight: 500; }
+    #liveInfo .gpu { display: inline-block; padding: 1px 7px; border-radius: 999px; margin-right: 6px; font-size: 11px; font-weight: 500;
+                     color: #fff; background: linear-gradient(90deg, var(--blue), var(--green)); }
     body.live #scrubWrap { display: none; }
     #liveInfo { display: none; flex: 1; min-width: 0; font-size: 12.5px; color: var(--on-surface-variant);
                 white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
@@ -261,6 +265,8 @@
         <input id="scrub" type="range" min="0" max="1000" value="0" step="1" aria-label="Timeline">
     </div>
     <span id="liveInfo"></span>
+    <button class="chip" id="btnIters" title="NeDO iterations per time step"><span class="ms">network_node</span><span class="lbl"></span></button>
+    <button class="chip" id="btnDamp" title="Velocity damping"><span class="ms">waves</span><span class="lbl"></span></button>
     <button class="chip" id="btnReset" title="Restart from the frame you left"><span class="ms">restart_alt</span><span class="lbl" data-i18n="reset"></span></button>
     <button class="chip" id="btnSpeed" title="Playback speed"><span class="ms">speed</span><span>1×</span></button>
     <button class="chip" id="btnMesh" title="Show the simulation mesh"><span class="ms">grid_4x4</span><span class="lbl" data-i18n="mesh"></span></button>
@@ -281,6 +287,7 @@ import * as THREE from 'three';
 import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
 import { RoomEnvironment } from 'three/addons/environments/RoomEnvironment.js';
 import { LiveSim } from './live.js';
+import { LiveNeDO, gpuDevice } from './live-nedo.js';
 
 // ------------------------------------------------------------------ copy
 const SCENES = [
@@ -326,13 +333,22 @@ const I18N = {
     liveCloth: { en: 'Grab the cloth and pull · drag empty space to orbit', zh: '抓住布料拖拽 · 拖空白处旋转视角' },
     liveJelly: { en: 'Grab a letter and fling it · drag empty space to orbit', zh: '抓住字母甩出去 · 拖空白处旋转视角' },
     liveNote: {
-        en: 'Live mode: starting from the frame you were on, a small XPBD solver keeps simulating in your browser so you can drag things around. It is a fast real-time approximation; the timeline playback is the NeDO solve.',
-        zh: '上手玩模式：从你所在的那一帧开始，浏览器里的一个小型 XPBD 实时求解器接着往下算，你可以随手拖拽。它是快速的实时近似；时间轴回放才是 NeDO 的求解结果。',
+        en: 'Live NeDO: starting from the frame you were on, the same 114K-parameter network now solves every time step on your GPU (WebGPU), and your pull is just one more energy term it minimises, together with elasticity, contact and friction. Divide-and-truncate keeps every layer from passing through another.',
+        zh: '实时 NeDO：从你所在的那一帧开始，同一个 11.4 万参数的网络直接在你的显卡上（WebGPU）求解每一个时间步；你的拖拽只是它和弹性、接触、摩擦一起最小化的又一项能量。Divide-and-Truncate 保证布层之间互不穿透。',
     },
+    liveNoteXpbd: {
+        en: 'This browser has no WebGPU, so live mode falls back to a small XPBD solver: a fast real-time approximation. Open the page in a current Chrome, Edge or Safari to drag with NeDO itself.',
+        zh: '这个浏览器不支持 WebGPU，上手玩模式退回到一个小型 XPBD 实时近似求解器。用新版 Chrome、Edge 或 Safari 打开，就能让 NeDO 本身来解你的拖拽。',
+    },
+    liveLoading: { en: 'Starting NeDO on your GPU…', zh: '正在显卡上启动 NeDO…' },
+    iters: { en: 'it', zh: '次迭代' },
+    damp: { en: ['No damping', 'Low damping', 'Damping', 'High damping'], zh: ['无阻尼', '低阻尼', '阻尼', '高阻尼'] },
+    realtime: { en: 'real time', zh: '实时速度' },
+    contacts: { en: 'contacts', zh: '接触对' },
     liveTag: { en: 'LIVE', zh: '实时' },
     cite: {
-        en: 'Solver: <a href="https://zhoujingyu.com/nedo/" target="_blank" rel="noopener">NeDO</a> — Neural Deformable Optimizer (Zhou, Zhou, Cao, Macklin &amp; Chen, 2026), its released 110K-parameter checkpoint, run offline and replayed here.',
-        zh: '求解器：<a href="https://zhoujingyu.com/nedo/" target="_blank" rel="noopener">NeDO</a> — Neural Deformable Optimizer（Zhou, Zhou, Cao, Macklin &amp; Chen, 2026），用的是官方发布的 11 万参数权重，离线算好后在这里回放。',
+        en: 'Solver: <a href="https://zhoujingyu.com/nedo/" target="_blank" rel="noopener">NeDO</a> — Neural Deformable Optimizer (Zhou, Zhou, Cao, Macklin &amp; Chen, 2026), its released 114K-parameter checkpoint. The timeline replays an offline solve; “Play with it” runs the same network live on your GPU.',
+        zh: '求解器：<a href="https://zhoujingyu.com/nedo/" target="_blank" rel="noopener">NeDO</a> — Neural Deformable Optimizer（Zhou, Zhou, Cao, Macklin &amp; Chen, 2026），官方发布的 11.4 万参数权重。时间轴回放的是离线解算；“上手玩”在你的显卡上实时运行同一个网络。',
     },
 };
 let lang = document.documentElement.lang === 'zh' ? 'zh' : 'en';
@@ -713,7 +729,8 @@ function renderCopy() {
     $('capCite').innerHTML = t(I18N.cite);
     $('loaderText').textContent = t(I18N.loading);
     $('liveLbl').textContent = t(liveOn ? I18N.liveExit : I18N.live);
-    $('capLive').textContent = t(I18N.liveNote);
+    $('capLive').textContent = t(current?.live?.kind === 'xpbd' ? I18N.liveNoteXpbd : I18N.liveNote);
+    renderLiveChips();
     const liveHint = t(SCENES[sceneIndex].id === 'jelly_google' ? I18N.liveJelly : I18N.liveCloth);
     $('liveInfo').textContent = liveHint;
     document.querySelector('#hint [data-i18n]').textContent = liveOn ? liveHint : t(I18N.hint);
@@ -739,6 +756,7 @@ async function selectScene(i) {
     $('loader').style.opacity = 1;
     const meta = await loadScene(SCENES[i].id);
     if (token !== loadToken) return;
+    current?.live?.destroy?.();
     current = buildObjects(meta);
     window.nedoCurrent = current;
     window.nedoCamera = camera;
@@ -860,20 +878,56 @@ function components(tris, n) {
     return comp;
 }
 async function buildLive(cur) {
-    const data = await loadSim(SCENES[sceneIndex].id);
+    const id = SCENES[sceneIndex].id;
+    const data = await loadSim(id);
     const meta = cur.meta, nv = meta.mesh.numVerts;
     let rest, comp;
     if (data.kind === 'tet') { rest = Float32Array.from(data.rest); comp = Int32Array.from(data.comp); }
     else { rest = new Float32Array(nv * 3); writeFrame(rest, meta, 0, 0, 0, nv, cur.dq); comp = components(meta.mesh.indices, nv); }
-    return new LiveSim({ kind: data.kind, rest, numSurface: nv, tris: meta.mesh.indices, tets: data.tets, comp,
-                         pins: data.pins, colliders: data.colliders, params: data.params });
+    const xpbd = () => new LiveSim({ kind: data.kind, rest, numSurface: nv, tris: meta.mesh.indices, tets: data.tets, comp,
+                                    pins: data.pins, colliders: data.colliders, params: data.params });
+    const device = new URLSearchParams(location.search).has('xpbd') ? null : await gpuDevice();
+    if (device) {
+        try {
+            const live = await LiveNeDO.create({
+                device, packUrl: `./data/${id}/nedo.bin.gz`, weightsUrl: './data/nedo_weights.bin.gz',
+                numSurface: nv, comp, interior: data.kind === 'tet' ? xpbd() : null,
+            });
+            live.setIterations(liveIters);
+            live.setDamping(DAMPING[liveDamp]);
+            return live;
+        } catch (err) {
+            console.warn('NeDO on WebGPU failed, using XPBD instead:', err);
+        }
+    }
+    const sim = xpbd();
+    sim.kind = 'xpbd';
+    return sim;
 }
+const ITERS = [5, 10, 20], DAMPING = [0, 0.5, 2, 6];
+let liveIters = 5, liveDamp = 1;
+function renderLiveChips() {
+    $('btnIters').querySelector('.lbl').textContent = `${liveIters} ${t(I18N.iters)}`;
+    $('btnDamp').querySelector('.lbl').textContent = t(I18N.damp)[liveDamp];
+    $('btnDamp').classList.toggle('on', liveDamp > 0);
+}
+$('btnIters').addEventListener('click', () => {
+    liveIters = ITERS[(ITERS.indexOf(liveIters) + 1) % ITERS.length];
+    current?.live?.setIterations?.(liveIters);
+    renderLiveChips();
+});
+$('btnDamp').addEventListener('click', () => {
+    liveDamp = (liveDamp + 1) % DAMPING.length;
+    current?.live?.setDamping?.(DAMPING[liveDamp]);
+    renderLiveChips();
+});
 async function enterLive() {
     if (!current || liveOn || liveBusy) return;
     const cur = current;
     liveBusy = true;
+    $('liveLbl').textContent = t(I18N.liveLoading);
     try { if (!cur.live) cur.live = await buildLive(cur); }
-    finally { liveBusy = false; }
+    finally { liveBusy = false; renderCopy(); }
     if (cur !== current) return;
     // start from exactly what is on screen, moving the way the playback was moving
     const meta = cur.meta, nv = meta.mesh.numVerts, last = meta.numFrames - 1;
@@ -890,6 +944,7 @@ async function enterLive() {
     orbitBefore = controls.autoRotate;
     controls.autoRotate = false; $('btnOrbit').classList.remove('on');
     document.body.classList.add('live');
+    document.body.classList.toggle('nedo', cur.live.kind === 'nedo');
     $('btnLive').classList.add('on');
     $('hint').style.opacity = 1;
     clearTimeout(enterLive.timer);
@@ -902,7 +957,7 @@ function exitLive(redraw = true) {
     endGrab();
     liveOn = false;
     controls.autoRotate = orbitBefore; $('btnOrbit').classList.toggle('on', orbitBefore);
-    document.body.classList.remove('live');
+    document.body.classList.remove('live', 'nedo');
     $('btnLive').classList.remove('on');
     canvas.classList.remove('can-grab');
     setPlaying(playing);
@@ -993,7 +1048,7 @@ function updateMarker() {
 
 // ------------------------------------------------------------------ main loop
 const clock = new THREE.Clock();
-let holdEnd = 0;
+let holdEnd = 0, liveInfoAt = 0;
 function tick() {
     const dt = Math.min(clock.getDelta(), 0.1);
     if (current && playing && !dragging) {
@@ -1011,6 +1066,15 @@ function tick() {
         updateMarker();
         if (hoverEvent) { canvas.classList.toggle('can-grab', !!pick(hoverEvent)); hoverEvent = null; }
         $('time').innerHTML = `<span class="dot"></span>${t(I18N.liveTag)} ${current.live.time.toFixed(1)} s`;
+        if (current.live.kind === 'nedo' && (liveInfoAt += dt) > 0.25) {
+            liveInfoAt = 0;
+            const L = current.live, st = L.stats;
+            const parts = [`<span class="gpu">NeDO · WebGPU</span>`, `<b>${L.iterations}</b> ${t(I18N.iters)}`];
+            if (!livePaused) parts.push(`<b>${Math.min(L.rate, 9.99).toFixed(2)}×</b> ${t(I18N.realtime)}`);
+            if (st) parts.push(`${t(I18N.contacts)} <b>${(st.vt + st.ee).toLocaleString()}</b>`);
+            if (L.stepMs !== null) parts.push(`<b>${L.stepMs.toFixed(1)}</b> ms/step`);
+            $('liveInfo').innerHTML = parts.join(' · ');
+        }
     } else if (current) {
         showFrame(frameT);
         const total = (current.meta.numFrames - 1) / current.meta.fps;

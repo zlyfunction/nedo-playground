@@ -9,17 +9,28 @@ NeDO replaces the Newton or Gauss–Seidel inner loop of an implicit-Euler cloth
 Each scene is simulated offline with the released checkpoint and baked into a compact clip.
 `index.html` replays it with three.js. Nothing runs server-side.
 
-**Play with it** (live mode) picks up whatever frame is on screen and keeps simulating it in the
-browser with a small XPBD solver (`live.js`), so you can drag the cloth or fling the letters.
-That part is a real-time approximation, not NeDO:
+**Play with it** (live mode) picks up whatever frame is on screen and keeps solving it with
+**the same NeDO network, live on your GPU** (`nedo-gpu.js`, WebGPU). Drag to pull the cloth or
+the letters; the pull is a soft spring added to NeDO's incremental potential, so the network
+itself resolves it every frame. The chips set the number of NeDO iterations per step (5/10/20)
+and an extra velocity damping.
 
-- cloth: inextensible stretch edges that are soft under compression, dihedral-pair bending,
-  long-range tethers to the curtain rings, vertex–triangle contacts between sheets (each contact
-  keeps the side it was first seen on, so a sheet that slips through is pushed back), friction
-- jelly: tet edge and volume constraints plus per-letter shape matching for body-scale stiffness;
-  interior vertices (not in the bake) are placed by a rigid fit and relaxed against the surface
-- the baked frame is not at rest, so rest lengths blend in from what is on screen over ~0.6 s
-- substeps adapt to keep the frame budget
+The WebGPU port is written from the Apache-2.0 reference and follows it kernel by kernel:
+
+- incremental potential: inertia, gravity, analytic collider contact and friction, StVK-style
+  cloth stretching with dihedral bending, or Stable Neo-Hookean tets
+- cloth self contact: vertex–triangle and edge–edge pairs from a GPU spatial hash, refreshed
+  only when a vertex leaves its DAT budget sphere (indirect dispatch, no CPU round trip)
+- the 113,574-parameter graph network (9-D features, one GNN block, global scale controller),
+  run in WGSL with shared-memory tiles; weights stream in once (`data/nedo_weights.bin.gz`)
+- DAT (divide-and-truncate) safeguards on every proposal and on the step predictor, so no
+  step can tunnel through a sheet
+- fixed-point atomics for the contact gradient scatter, gathers for everything else
+
+Checked against the PyTorch reference step by step: positions agree to ~1e-7 m, the
+learned log step sizes to 1e-5, and the contact pair sets are identical. Speed depends on the
+GPU; the status line under the scene shows the real-time factor and GPU ms per step. Without WebGPU, or with
+`?xpbd` in the URL, live mode falls back to the small XPBD solver in `live.js`.
 
 | scene | what | mesh |
 |---|---|---|
@@ -45,7 +56,8 @@ python run.py jelly_google      # ~5 min on 2 CPU cores
 python run.py curtain_reveal    # ~7 min
 python run.py cloth_spin        # ~25 min on 4 cores
 python bake.py raw/jelly_google.npz jelly_google   # -> data/jelly_google/
-python simdata.py                                  # -> data/*/sim.json for live mode
+python simdata.py                                  # -> data/*/sim.json (XPBD fallback)
+python gpudata.py                                  # -> data/*/nedo.bin.gz + data/nedo_weights.bin.gz
 ```
 
 `--quick` runs a coarse, short version of a scene for iteration.
@@ -58,7 +70,10 @@ gen/shapes.py      Google Sans glyph -> conforming prism-split tets; four-colour
 gen/scenes.py      scene definitions (meshes, kinematic bodies, pins, materials)
 gen/run.py         simulation driver -> gen/raw/<scene>.npz (30 fps)
 gen/bake.py        -> data/<scene>/scene.json + frames.bin.gz (delta-coded int16)
-gen/simdata.py     -> data/<scene>/sim.json (tets, pins, colliders, live-solver parameters)
+gen/simdata.py     -> data/<scene>/sim.json (tets, pins, colliders, XPBD parameters)
+gen/gpudata.py     -> data/<scene>/nedo.bin.gz (NeDO model arrays) + data/nedo_weights.bin.gz
 index.html         three.js player
-live.js            real-time XPBD solver behind "Play with it"
+nedo-gpu.js        NeDO solver in WebGPU (WGSL kernels, DAT, spatial hash, network)
+live-nedo.js       "Play with it" driver: real-time stepping, pull spring, stats
+live.js            XPBD fallback when WebGPU is unavailable
 ```
