@@ -183,7 +183,9 @@
     #liveInfo .gpu { display: inline-block; padding: 1px 7px; border-radius: 999px; margin-right: 6px; font-size: 11px; font-weight: 500;
                      color: #fff; background: linear-gradient(90deg, var(--blue), var(--green)); }
     body.live #scrubWrap { display: none; }
-    #liveInfo { display: none; flex: 1; min-width: 0; font-size: 12.5px; color: var(--on-surface-variant);
+    #liveInfo { display: none; position: fixed; left: 50%; transform: translateX(-50%); z-index: 5;
+                bottom: calc(max(18px, env(safe-area-inset-bottom)) + 74px); padding: 6px 14px 6px 6px; border-radius: 999px;
+                max-width: calc(100vw - 24px); font-size: 12.5px; color: var(--on-surface-variant);
                 white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
     body.live #liveInfo { display: block; }
     #time .dot { display: inline-block; width: 8px; height: 8px; border-radius: 50%; background: var(--red);
@@ -228,7 +230,7 @@
         .seg button:not(.on) .lbl { display: none; }
         #topbar { gap: 2px; }
         #btnSpeed { display: none; }
-        body.live #liveInfo { display: none; }
+        #liveInfo { font-size: 11.5px; }
         body.live #player { justify-content: space-between; }
     }
 </style>
@@ -257,6 +259,7 @@
 
 <div id="loader"><div><div class="dots"><b></b><b></b><b></b><b></b></div><p id="loaderText"></p></div></div>
 
+<div id="liveInfo" class="glass"></div>
 <div id="player" class="glass">
     <button id="btnPlay" aria-label="Play / pause"><span class="ms">pause</span></button>
     <span id="time">0.00 / 0.00 s</span>
@@ -264,7 +267,6 @@
         <div id="scrubTrack"><div id="scrubFill"></div></div>
         <input id="scrub" type="range" min="0" max="1000" value="0" step="1" aria-label="Timeline">
     </div>
-    <span id="liveInfo"></span>
     <button class="chip" id="btnIters" title="NeDO iterations per time step"><span class="ms">network_node</span><span class="lbl"></span></button>
     <button class="chip" id="btnDamp" title="Velocity damping"><span class="ms">waves</span><span class="lbl"></span></button>
     <button class="chip" id="btnReset" title="Restart from the frame you left"><span class="ms">restart_alt</span><span class="lbl" data-i18n="reset"></span></button>
