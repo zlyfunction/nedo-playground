@@ -230,7 +230,9 @@
         .seg button:not(.on) .lbl { display: none; }
         #topbar { gap: 2px; }
         #btnSpeed { display: none; }
-        #liveInfo { font-size: 11.5px; }
+        #liveInfo { font-size: 11.5px; bottom: auto; top: calc(max(14px, env(safe-area-inset-top)) + 64px); }
+        body.live.nedo #btnDamp { display: none; }
+        body.live #player { gap: 6px; }
         body.live #player { justify-content: space-between; }
     }
 </style>
