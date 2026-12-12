@@ -43,7 +43,6 @@ export async function loadPack(url) {
 
 const TABLE = 32768; // spatial hash cells
 const WG = 64;
-const TILE = 8; // vertices per workgroup in the network kernels
 
 // ------------------------------------------------------------------------------------------ WGSL
 function collidersWGSL(colliders) {
@@ -97,6 +96,32 @@ ${code}  return BodyHit(p - vec3f(0.0, 1e8, 0.0), vec3f(0.0, 1.0, 0.0));
 }
 
 function shaderSource(L) {
+  const TILE = L.tile, TQ = TILE / 4, VG = TILE / 8, NT = 24 * VG;
+  const U8 = (f) => [0, 1, 2, 3, 4, 5, 6, 7].map(f).join("\n  ");
+  // acc[0..7] += W^T src over 96 inputs (weights input-major with row stride ldw, columns off + c0 .. + 3)
+  const MM = (src, W, ldw, off, acc) => `for (var j = 0u; j < 96u; j++) {
+    let w = wv(${W} + j * ${ldw}u + ${off} + c0);
+    let va = ${src}[j * ${TQ}u + vq]; let vb = ${src}[j * ${TQ}u + vq + 1u];
+    ${acc}[0] += w * va.x; ${acc}[1] += w * va.y; ${acc}[2] += w * va.z; ${acc}[3] += w * va.w;
+    ${acc}[4] += w * vb.x; ${acc}[5] += w * vb.y; ${acc}[6] += w * vb.z; ${acc}[7] += w * vb.w;
+  }`;
+  // the thread's 4 channels x 8 vertices into shared memory, channel-major
+  const STORE_T = (dst, a) => `for (var k = 0u; k < 4u; k++) {
+    ${dst}[(c0 + k) * ${TQ}u + vq] = vec4f(${a}[0][k], ${a}[1][k], ${a}[2][k], ${a}[3][k]);
+    ${dst}[(c0 + k) * ${TQ}u + vq + 1u] = vec4f(${a}[4][k], ${a}[5][k], ${a}[6][k], ${a}[7][k]);
+  }`;
+  // layer norm over the 96 channels of each vertex (two passes, as torch), in place on a[0..7]
+  const LN = (a, G, B) => `
+  ${U8((i) => `NP[cg * ${TILE}u + 8u * vg + ${i}u] = dot(${a}[${i}], vec4f(1.0));`)}
+  workgroupBarrier();
+  if (lid < ${TILE}u) { var s = 0.0; for (var c = 0u; c < 24u; c++) { s += NP[c * ${TILE}u + lid]; } NQ[lid].x = s / 96.0; }
+  workgroupBarrier();
+  ${U8((i) => `{ let d = ${a}[${i}] - vec4f(NQ[8u * vg + ${i}u].x); NP[cg * ${TILE}u + 8u * vg + ${i}u] = dot(d, d); }`)}
+  workgroupBarrier();
+  if (lid < ${TILE}u) { var s = 0.0; for (var c = 0u; c < 24u; c++) { s += NP[c * ${TILE}u + lid]; } NQ[lid].y = inverseSqrt(s / 96.0 + 1e-5); }
+  workgroupBarrier();
+  { let g = wv(${G} + c0); let b = wv(${B} + c0);
+  ${U8((i) => `{ let q = NQ[8u * vg + ${i}u]; ${a}[${i}] = (${a}[${i}] - vec4f(q.x)) * q.y * g + b; }`)} }`;
   const C = (name, value) => `const ${name} = ${Number.isInteger(value) ? `${value}u` : value};\n`;
   let consts = "";
   for (const [k, v] of Object.entries(L.u)) consts += C(k, v);
@@ -107,7 +132,7 @@ struct Params {
   vel_scale: f32,   // dt * exp(-damping * dt)
   pull_alpha: f32,  // attachment stiffness in units of m / dt^2
   pull_on: f32,
-  pad0: f32,
+  pull_step: f32,  // farthest the pull target moves toward the pointer in one step
   pull_target: vec4f,
 };
 
@@ -307,6 +332,13 @@ fn tet_grad(t: u32, corner: u32) -> vec3f {
 @compute @workgroup_size(${WG})
 fn predict(@builtin(global_invocation_id) gid: vec3u) {
   let i = gid.x;
+  if (i == 0u && P.pull_on > 0.5) {
+    // the pull target chases the pointer (P.pull_target) at a bounded speed, in simulated time
+    let t = D[D_SCAL + 4u].xyz;
+    let d = P.pull_target.xyz - t;
+    let len = length(d);
+    if (len > 0.0) { D[D_SCAL + 4u] = vec4f(t + d * min(1.0, P.pull_step / len), 0.0); }
+  }
   if (i >= NV) { return; }
   let x = xpos(i); let v = D[D_V + i].xyz; let vp = D[D_VP + i].xyz;
   var inert = x + P.vel_scale * v;
@@ -317,6 +349,10 @@ fn predict(@builtin(global_invocation_id) gid: vec3u) {
   if (pinned(i)) { inert = x; tgt = x; }
   D[D_INERT + i] = vec4f(inert, 0.0);
   D[D_TARGET + i] = vec4f(tgt, 0.0);
+  D[D_CAND + i] = vec4f(x, 0.0);
+  D[D_PROP + i] = vec4f(tgt, 0.0);
+  D[D_DISP + i] = vec4f(tgt - x, 0.0);
+  atomicStore(&AT[A_FRAC + i], bitcast<u32>(1.0));
   for (var s = 0u; s < NC; s++) {
     let hit = body_query(x, s);
     D[D_BODY + 2u * (i * NC + s)] = vec4f(hit.p, 0.0);
@@ -324,22 +360,6 @@ fn predict(@builtin(global_invocation_id) gid: vec3u) {
   }
 }
 
-// DAT init: proposal in D_PROP, origin = candidate (or x at the start of the step)
-@compute @workgroup_size(${WG})
-fn dat_init(@builtin(global_invocation_id) gid: vec3u) {
-  let i = gid.x;
-  if (i >= NV) { return; }
-  D[D_DISP + i] = vec4f(D[D_PROP + i].xyz - cand(i), 0.0);
-  atomicStore(&AT[A_FRAC + i], bitcast<u32>(1.0));
-}
-
-@compute @workgroup_size(${WG})
-fn copy_x_to_cand(@builtin(global_invocation_id) gid: vec3u) {
-  let i = gid.x;
-  if (i >= NV) { return; }
-  D[D_CAND + i] = D[D_X + i];
-  D[D_PROP + i] = D[D_TARGET + i];
-}
 
 // later predictor rounds run only when the previous round refreshed the snapshot (as NeDO's prepare)
 @compute @workgroup_size(${WG})
@@ -351,15 +371,12 @@ fn pred_init(@builtin(global_invocation_id) gid: vec3u) {
   atomicStore(&AT[A_FRAC + i], bitcast<u32>(1.0));
 }
 
-@compute @workgroup_size(1)
-fn round_clear() { atomicStore(&AT[A_ROUND], 0u); }
 
 @compute @workgroup_size(1)
 fn pred_args() {
-  let on = atomicLoad(&AT[A_ROUND]) != 0u;
+  let on = atomicExchange(&AT[A_ROUND], 0u) != 0u;
   IND[24u] = select(0u, (NV + ${WG - 1}u) / ${WG}u, on); IND[25u] = 1u; IND[26u] = 1u;
-  IND[27u] = select(0u, IND[18u], on); IND[28u] = 1u; IND[29u] = 1u;
-  IND[30u] = select(0u, IND[21u], on); IND[31u] = 1u; IND[32u] = 1u;
+  IND[27u] = select(0u, IND[12u], on); IND[28u] = 1u; IND[29u] = 1u;
 }
 
 // ------------------------------------------------------------------------------ gradient
@@ -399,23 +416,23 @@ fn scatter_contact(sep: vec3f, ids: vec4u, w: vec4f, radius: f32, stiffness: f32
   for (var k = 0u; k < 4u; k++) { add_grad(ids[k], w[k] * force); }
 }
 
-@compute @workgroup_size(${WG})
-fn contact_vt(@builtin(global_invocation_id) gid: vec3u) {
-  let k = gid.x;
-  let count = min(atomicLoad(&AT[A_VTCOUNT]), CAP_VT);
-  if (k >= count) { return; }
+fn contact_vt(k: u32) {
   vt_pair_force(PL[P_VT + 2u * k], PL[P_VT + 2u * k + 1u], CLOTH_RADIUS, CLOTH_K, CLOTH_FRICTION);
 }
 
-@compute @workgroup_size(${WG})
-fn contact_ee(@builtin(global_invocation_id) gid: vec3u) {
-  let k = gid.x;
-  let count = min(atomicLoad(&AT[A_EECOUNT]), CAP_EE);
-  if (k >= count) { return; }
+fn contact_ee(k: u32) {
   ee_pair_force(PL[P_EE + 2u * k], PL[P_EE + 2u * k + 1u], CLOTH_RADIUS, CLOTH_K, CLOTH_FRICTION);
 }
 
 var<workgroup> red: array<f32, ${WG}>;
+
+// vertex-triangle pairs first, then edge-edge pairs, in one dispatch
+@compute @workgroup_size(${WG})
+fn contact_pairs(@builtin(global_invocation_id) gid: vec3u) {
+  let nvt = min(atomicLoad(&AT[A_VTCOUNT]), CAP_VT);
+  let nee = min(atomicLoad(&AT[A_EECOUNT]), CAP_EE);
+  if (gid.x < nvt) { contact_vt(gid.x); } else if (gid.x - nvt < nee) { contact_ee(gid.x - nvt); }
+}
 
 @compute @workgroup_size(${WG})
 fn vertex_grad(@builtin(global_invocation_id) gid: vec3u, @builtin(local_invocation_id) lid: vec3u,
@@ -463,7 +480,7 @@ fn vertex_grad(@builtin(global_invocation_id) gid: vec3u, @builtin(local_invocat
     // the pull: attachment energy 0.5 * w * alpha * m / dt^2 * |x - (target + offset)|^2
     let pw = D[D_PULL + i];
     if (P.pull_on > 0.5 && pw.w > 0.0) {
-      g += pw.w * P.pull_alpha * m / (DT * DT) * (x - (P.pull_target.xyz + pw.xyz));
+      g += pw.w * P.pull_alpha * m / (DT * DT) * (x - (D[D_SCAL + 4u].xyz + pw.xyz));
     }
     if (pinned(i)) { g = vec3f(0.0); }
     D[D_GRAD + i] = vec4f(g, 0.0);
@@ -478,230 +495,184 @@ fn vertex_grad(@builtin(global_invocation_id) gid: vec3u, @builtin(local_invocat
   if (lid.x == 0u) { D[D_PART + wid.x] = vec4f(red[0], 0.0, 0.0, 0.0); }
 }
 
-@compute @workgroup_size(${WG})
-fn reduce_rms(@builtin(local_invocation_id) lid: vec3u) {
-  var s = 0.0;
-  for (var k = lid.x; k < NWG_V; k += ${WG}u) { s += D[D_PART + k].x; }
-  red[lid.x] = s;
-  workgroupBarrier();
-  for (var h = ${WG / 2}u; h > 0u; h >>= 1u) {
-    if (lid.x < h) { red[lid.x] += red[lid.x + h]; }
-    workgroupBarrier();
-  }
-  if (lid.x == 0u) {
-    let rms = max(sqrt(red[0] / f32(FREE_COUNT)), 1e-30);
-    var sc = D[D_SCAL];
-    sc.x = rms;
-    D[D_SCAL] = sc;
-  }
-}
 
 // ------------------------------------------------------------------------------ network
-var<workgroup> s0: array<f32, ${TILE * 96}>;
-var<workgroup> s1: array<f32, ${TILE * 96}>;
-var<workgroup> big: array<f32, ${TILE * 192}>;
-var<workgroup> stats: array<vec2f, ${TILE}>;
+// A workgroup takes TILE vertices. Thread (cg, vg) owns channels 4cg..4cg+3 of vertices 8vg..8vg+7, so each
+// weight it loads feeds 32 multiply-adds. Layer inputs sit in shared memory channel-major as vec4s of 4 vertices.
+var<workgroup> NA: array<vec4f, ${96 * TQ}>;
+var<workgroup> NB: array<vec4f, ${96 * TQ}>;
+var<workgroup> NP: array<f32, ${24 * TILE}>;
+var<workgroup> NQ: array<vec2f, ${TILE}>;
 
-fn layer_norm_stats(src: u32, lid: u32) {
-  // src 0: s0, 1: s1 ; threads 0..TILE-1 compute mean and 1/std of one vertex each
-  if (lid < ${TILE}u) {
-    var mean = 0.0;
-    for (var c = 0u; c < 96u; c++) { mean += select(s0[lid * 96u + c], s1[lid * 96u + c], src == 1u); }
-    mean /= 96.0;
-    var var_ = 0.0;
-    for (var c = 0u; c < 96u; c++) {
-      let d = select(s0[lid * 96u + c], s1[lid * 96u + c], src == 1u) - mean;
-      var_ += d * d;
-    }
-    stats[lid] = vec2f(mean, inverseSqrt(var_ / 96.0 + 1e-5));
-  }
-}
-
-@compute @workgroup_size(96)
+fn wv(i: u32) -> vec4f { return vec4f(WT[i], WT[i + 1u], WT[i + 2u], WT[i + 3u]); }
+fn hv(i: u32) -> vec4f { return vec4f(HB[i], HB[i + 1u], HB[i + 2u], HB[i + 3u]); }
+fn hstore(i: u32, x: vec4f) { HB[i] = x.x; HB[i + 1u] = x.y; HB[i + 2u] = x.z; HB[i + 3u] = x.w; }
+fn silu4(x: vec4f) -> vec4f { return vec4f(silu(x.x), silu(x.y), silu(x.z), silu(x.w)); }
+fn gelu4(x: vec4f) -> vec4f { return vec4f(gelu(x.x), gelu(x.y), gelu(x.z), gelu(x.w)); }
+@compute @workgroup_size(${NT})
 fn nn_encode(@builtin(local_invocation_id) lid3: vec3u, @builtin(workgroup_id) wid: vec3u) {
-  let lid = lid3.x;
+  let lid = lid3.x; let cg = lid % 24u; let vg = lid / 24u; let c0 = 4u * cg; let vq = 2u * vg;
   let base = wid.x * ${TILE}u;
+  // rms of the free gradient from vertex_grad's partial sums (every workgroup reduces them the same way)
+  // (64 strided sums and a tree, the same order as a single 64-thread reduction)
+  for (var r = lid; r < 64u; r += ${NT}u) {
+    var s = 0.0;
+    for (var k = r; k < NWG_V; k += 64u) { s += D[D_PART + k].x; }
+    NP[r] = s;
+  }
+  workgroupBarrier();
+  for (var h = 32u; h > 0u; h >>= 1u) {
+    for (var r = lid; r < h; r += ${NT}u) { NP[r] += NP[r + h]; }
+    workgroupBarrier();
+  }
+  if (lid == 0u) { NQ[0].x = max(sqrt(NP[0] / f32(FREE_COUNT)), 1e-30); }
+  workgroupBarrier();
+  let rms = NQ[0].x;
+  if (wid.x == 0u && lid == 0u) { var sc = D[D_SCAL]; sc.x = rms; D[D_SCAL] = sc; }
+  workgroupBarrier();
   // features: soft_clip(g / rms), soft_clip(last_g / rms), soft_clip(last_update / exp(log_scale))
-  let sc = D[D_SCAL];
   let ls = D[D_SCAL + 1u].xyz;
-  if (lid < ${TILE * 9}u) {
-    let t = lid / 9u; let k = lid % 9u; let v = base + t;
+  for (var e = lid; e < ${TILE * 9}u; e += ${NT}u) {
+    let t = e / 9u; let k = e % 9u; let v = base + t;
     var f = 0.0;
     if (v < NV) {
       let comp = k % 3u;
-      if (k < 3u) { f = soft_clip(D[D_GRAD + v][comp] / sc.x); }
+      if (k < 3u) { f = soft_clip(D[D_GRAD + v][comp] / rms); }
       else if (!pinned(v)) {
-        if (k < 6u) { f = soft_clip(D[D_LG + v][comp] / sc.x); }
+        if (k < 6u) { f = soft_clip(D[D_LG + v][comp] / rms); }
         else { f = soft_clip(D[D_LU + v][comp] / max(exp(ls[comp]), 1e-37)); }
       }
     }
-    big[t * 9u + k] = f;
+    NP[k * ${TILE}u + t] = f;
   }
   workgroupBarrier();
+  var acc: array<vec4f, 8>;
   // hidden = silu(W0 f + b0)
-  for (var t = 0u; t < ${TILE}u; t++) {
-    var acc = WT[W_ENC0B + lid];
-    for (var k = 0u; k < 9u; k++) { acc += WT[W_ENC0W + k * 96u + lid] * big[t * 9u + k]; }
-    s0[t * 96u + lid] = silu(acc);
+  { let b = wv(W_ENC0B + c0); ${U8((i) => `acc[${i}] = b;`)} }
+  for (var k = 0u; k < 9u; k++) {
+    let w = wv(W_ENC0W + k * 96u + c0);
+    let o = k * ${TILE}u + 8u * vg;
+    ${U8((i) => `acc[${i}] += w * NP[o + ${i}u];`)}
   }
+  ${U8((i) => `acc[${i}] = silu4(acc[${i}]);`)}
+  ${STORE_T("NA", "acc")}
   workgroupBarrier();
   // h0 = W2 hidden + b2
-  var acc: array<f32, ${TILE}>;
-  for (var t = 0u; t < ${TILE}u; t++) { acc[t] = WT[W_ENC2B + lid]; }
-  for (var j = 0u; j < 96u; j++) {
-    let w = WT[W_ENC2W + j * 96u + lid];
-    for (var t = 0u; t < ${TILE}u; t++) { acc[t] += w * s0[t * 96u + j]; }
-  }
-  for (var t = 0u; t < ${TILE}u; t++) {
-    s1[t * 96u + lid] = acc[t];
-    let v = base + t;
-    if (v < NV) { HB[H_H0 + v * 96u + lid] = acc[t]; }
-  }
-  workgroupBarrier();
-  layer_norm_stats(1u, lid);
-  workgroupBarrier();
-  let g = WT[W_N1W + lid]; let b = WT[W_N1B + lid];
-  for (var t = 0u; t < ${TILE}u; t++) {
-    let v = base + t;
-    if (v < NV) { HB[H_N1 + v * 96u + lid] = (s1[t * 96u + lid] - stats[t].x) * stats[t].y * g + b; }
-  }
+  { let b = wv(W_ENC2B + c0); ${U8((i) => `acc[${i}] = b;`)} }
+  ${MM("NA", "W_ENC2W", 96, "0u", "acc")}
+  ${U8((i) => `if (base + 8u * vg + ${i}u < NV) { hstore(H_H0 + (base + 8u * vg + ${i}u) * 96u + c0, acc[${i}]); }`)}
+  ${LN("acc", "W_N1W", "W_N1B")}
+  ${U8((i) => `if (base + 8u * vg + ${i}u < NV) { hstore(H_N1 + (base + 8u * vg + ${i}u) * 96u + c0, acc[${i}]); }`)}
 }
 
-@compute @workgroup_size(96)
+@compute @workgroup_size(${NT})
 fn nn_block(@builtin(local_invocation_id) lid3: vec3u, @builtin(workgroup_id) wid: vec3u) {
-  let lid = lid3.x;
+  let lid = lid3.x; let cg = lid % 24u; let vg = lid / 24u; let c0 = 4u * cg; let vq = 2u * vg;
   let base = wid.x * ${TILE}u;
+  var acc: array<vec4f, 8>;
+  var xr: array<vec4f, 8>;
   // 1. neighbour mean of norm1(h0) (self loop included)
-  for (var t = 0u; t < ${TILE}u; t++) {
-    let v = base + t;
-    var m = 0.0;
+  ${U8((i) => `{
+    let v = base + 8u * vg + ${i}u;
+    var m = vec4f(0.0);
     if (v < NV) {
       let a = ST[S_GRAPHPTR + v]; let e = ST[S_GRAPHPTR + v + 1u];
-      for (var k = a; k < e; k++) { m += HB[H_N1 + ST[S_GRAPH + k] * 96u + lid]; }
+      for (var k = a; k < e; k++) { m += hv(H_N1 + ST[S_GRAPH + k] * 96u + c0); }
       m /= f32(max(e - a, 1u));
     }
-    s0[t * 96u + lid] = m;
-  }
+    acc[${i}] = m;
+  }`)}
+  ${STORE_T("NA", "acc")}
   workgroupBarrier();
   // 2. x = h0 + projection(mean)
-  var acc: array<f32, ${TILE}>;
-  for (var t = 0u; t < ${TILE}u; t++) {
-    let v = min(base + t, NV - 1u);
-    acc[t] = WT[W_PROJB + lid] + HB[H_H0 + v * 96u + lid];
-  }
-  for (var j = 0u; j < 96u; j++) {
-    let w = WT[W_PROJW + j * 96u + lid];
-    for (var t = 0u; t < ${TILE}u; t++) { acc[t] += w * s0[t * 96u + j]; }
-  }
-  for (var t = 0u; t < ${TILE}u; t++) { s1[t * 96u + lid] = acc[t]; }
+  { let b = wv(W_PROJB + c0); ${U8((i) => `xr[${i}] = b + hv(H_H0 + min(base + 8u * vg + ${i}u, NV - 1u) * 96u + c0);`)} }
+  ${MM("NA", "W_PROJW", 96, "0u", "xr")}
+  // 3. y = norm2(x)
+  ${U8((i) => `acc[${i}] = xr[${i}];`)}
+  ${LN("acc", "W_N2W", "W_N2B")}
+  ${STORE_T("NB", "acc")}
   workgroupBarrier();
-  // 3. y = norm2(x) -> s0
-  layer_norm_stats(1u, lid);
-  workgroupBarrier();
-  {
-    let g = WT[W_N2W + lid]; let b = WT[W_N2B + lid];
-    for (var t = 0u; t < ${TILE}u; t++) { s0[t * 96u + lid] = (s1[t * 96u + lid] - stats[t].x) * stats[t].y * g + b; }
-  }
-  workgroupBarrier();
-  // 4. x += W_m2 gelu(W_m0 y + b_m0) + b_m2, in two halves of 192 hidden channels
-  for (var t = 0u; t < ${TILE}u; t++) { acc[t] = WT[W_M2B + lid]; }
-  for (var hh = 0u; hh < 2u; hh++) {
-    for (var q = 0u; q < 2u; q++) {
-      let o = hh * 192u + q * 96u + lid;
-      var h: array<f32, ${TILE}>;
-      for (var t = 0u; t < ${TILE}u; t++) { h[t] = WT[W_M0B + o]; }
-      for (var j = 0u; j < 96u; j++) {
-        let w = WT[W_M0W + j * 384u + o];
-        for (var t = 0u; t < ${TILE}u; t++) { h[t] += w * s0[t * 96u + j]; }
-      }
-      for (var t = 0u; t < ${TILE}u; t++) { big[t * 192u + q * 96u + lid] = gelu(h[t]); }
-    }
+  // 4. x += W_m2 gelu(W_m0 y + b_m0) + b_m2, over four chunks of 96 hidden channels
+  { let b = wv(W_M2B + c0); ${U8((i) => `xr[${i}] += b;`)} }
+  for (var q = 0u; q < 4u; q++) {
+    { let b = wv(W_M0B + q * 96u + c0); ${U8((i) => `acc[${i}] = b;`)} }
+    ${MM("NB", "W_M0W", 384, "q * 96u", "acc")}
+    ${U8((i) => `acc[${i}] = gelu4(acc[${i}]);`)}
+    ${STORE_T("NA", "acc")}
     workgroupBarrier();
-    for (var k = 0u; k < 192u; k++) {
-      let w = WT[W_M2W + (hh * 192u + k) * 96u + lid];
-      for (var t = 0u; t < ${TILE}u; t++) { acc[t] += w * big[t * 192u + k]; }
-    }
+    ${MM("NA", "(W_M2W + q * 9216u)", 96, "0u", "xr")}
     workgroupBarrier();
   }
-  for (var t = 0u; t < ${TILE}u; t++) { s1[t * 96u + lid] += acc[t]; }
-  workgroupBarrier();
-  // 5. hn = output_norm(x) -> s0, stored for the pooled controller
-  layer_norm_stats(1u, lid);
-  workgroupBarrier();
+  // 5. hn = output_norm(x); per-workgroup sums of hn feed the scale controller
+  ${U8((i) => `acc[${i}] = xr[${i}];`)}
+  ${LN("acc", "W_ONW", "W_ONB")}
   {
-    let g = WT[W_ONW + lid]; let b = WT[W_ONB + lid];
-    for (var t = 0u; t < ${TILE}u; t++) {
-      let hn = (s1[t * 96u + lid] - stats[t].x) * stats[t].y * g + b;
-      s0[t * 96u + lid] = hn;
-      let v = base + t;
-      if (v < NV) { HB[H_HN + v * 96u + lid] = hn; }
-    }
+    var ps = vec4f(0.0);
+    ${U8((i) => `if (base + 8u * vg + ${i}u < NV) { ps += acc[${i}]; }`)}
+    NP[vg * 96u + c0] = ps.x; NP[vg * 96u + c0 + 1u] = ps.y; NP[vg * 96u + c0 + 2u] = ps.z; NP[vg * 96u + c0 + 3u] = ps.w;
   }
+  ${STORE_T("NB", "acc")}
   workgroupBarrier();
+  for (var c = lid; c < 96u; c += ${NT}u) {
+    var s = 0.0;
+    for (var g = 0u; g < ${VG}u; g++) { s += NP[g * 96u + c]; }
+    HB[H_POOL + wid.x * 96u + c] = s;
+  }
   // 6. direction = tanh(W_d2 silu(W_d0 hn + b) + b)
-  for (var t = 0u; t < ${TILE}u; t++) { acc[t] = WT[W_D0B + lid]; }
-  for (var j = 0u; j < 96u; j++) {
-    let w = WT[W_D0W + j * 96u + lid];
-    for (var t = 0u; t < ${TILE}u; t++) { acc[t] += w * s0[t * 96u + j]; }
-  }
-  for (var t = 0u; t < ${TILE}u; t++) { big[t * 96u + lid] = silu(acc[t]); }
+  { let b = wv(W_D0B + c0); ${U8((i) => `acc[${i}] = b;`)} }
+  ${MM("NB", "W_D0W", 96, "0u", "acc")}
+  ${U8((i) => `acc[${i}] = silu4(acc[${i}]);`)}
+  ${STORE_T("NA", "acc")}
   workgroupBarrier();
-  if (lid < ${TILE * 3}u) {
-    let t = lid / 3u; let k = lid % 3u;
+  for (var e = lid; e < ${TILE * 3}u; e += ${NT}u) {
+    let t = e / 3u; let k = e % 3u;
     var d = WT[W_D2B + k];
-    for (var j = 0u; j < 96u; j++) { d += WT[W_D2W + k * 96u + j] * big[t * 96u + j]; }
-    s1[t * 3u + k] = safe_tanh(d);
+    for (var j = 0u; j < 96u; j++) { d += WT[W_D2W + k * 96u + j] * NA[j * ${TQ}u + t / 4u][t % 4u]; }
+    NP[t * 3u + k] = safe_tanh(d);
   }
   workgroupBarrier();
   if (lid < ${TILE}u) {
     let v = base + lid;
-    if (v < NV) { D[D_DIR + v] = vec4f(s1[lid * 3u], s1[lid * 3u + 1u], s1[lid * 3u + 2u], 0.0); }
+    if (v < NV) { D[D_DIR + v] = vec4f(NP[lid * 3u], NP[lid * 3u + 1u], NP[lid * 3u + 2u], 0.0); }
   }
-}
-
-// mean of output_norm(hidden) over all vertices: partial sums per workgroup of ${WG} vertices
-@compute @workgroup_size(96)
-fn nn_pool(@builtin(local_invocation_id) lid3: vec3u, @builtin(workgroup_id) wid: vec3u) {
-  let lid = lid3.x;
-  var s = 0.0;
-  let v0 = wid.x * ${WG}u;
-  for (var v = v0; v < min(v0 + ${WG}u, NV); v++) { s += HB[H_HN + v * 96u + lid]; }
-  HB[H_POOL + wid.x * 96u + lid] = s;
 }
 
 var<workgroup> pooled: array<f32, 96>;
 var<workgroup> sh1: array<f32, 96>;
+var<workgroup> next_ls: array<f32, 3>;
 
-@compute @workgroup_size(96)
-fn nn_controller(@builtin(local_invocation_id) lid3: vec3u) {
-  let lid = lid3.x;
-  var s = 0.0;
-  for (var w = 0u; w < NWG_V; w++) { s += HB[H_POOL + w * 96u + lid]; }
-  pooled[lid] = s / f32(NV);
-  workgroupBarrier();
-  var a = WT[W_S0B + lid];
-  for (var j = 0u; j < 96u; j++) { a += WT[W_S0W + j * 96u + lid] * pooled[j]; }
-  sh1[lid] = silu(a);
-  workgroupBarrier();
-  if (lid == 0u) {
-    let ls = D[D_SCAL + 1u].xyz;
-    var next = vec3f(0.0);
-    for (var k = 0u; k < 3u; k++) {
-      var o = WT[W_S2B + k];
-      for (var j = 0u; j < 96u; j++) { o += WT[W_S2W + k * 96u + j] * sh1[j]; }
-      let controller = 2.0 * safe_tanh(o / 2.0) - 1.0;
-      next[k] = max(ls[k] + controller, MIN_LOG_SCALE);
-    }
-    D[D_SCAL + 2u] = vec4f(exp(next), 0.0);                 // step size of this update
-    D[D_SCAL + 1u] = vec4f(min(next, vec3f(MAX_LOG_SCALE)), 0.0); // history keeps the DAT-capped scale
-  }
-}
-
+// The scale controller on the mean hidden state, evaluated identically by every workgroup, then the proposal.
 @compute @workgroup_size(${WG})
-fn propose(@builtin(global_invocation_id) gid: vec3u) {
+fn propose(@builtin(global_invocation_id) gid: vec3u, @builtin(local_invocation_id) lid3: vec3u,
+           @builtin(workgroup_id) wid: vec3u) {
+  let lid = lid3.x;
+  for (var c = lid; c < 96u; c += ${WG}u) {
+    var s = 0.0;
+    for (var w = 0u; w < NTILES; w++) { s += HB[H_POOL + w * 96u + c]; }
+    pooled[c] = s / f32(NV);
+  }
+  workgroupBarrier();
+  for (var c = lid; c < 96u; c += ${WG}u) {
+    var a = WT[W_S0B + c];
+    for (var j = 0u; j < 96u; j++) { a += WT[W_S0W + j * 96u + c] * pooled[j]; }
+    sh1[c] = silu(a);
+  }
+  workgroupBarrier();
+  if (lid < 3u) {
+    var o = WT[W_S2B + lid];
+    for (var j = 0u; j < 96u; j++) { o += WT[W_S2W + lid * 96u + j] * sh1[j]; }
+    let controller = 2.0 * safe_tanh(o / 2.0) - 1.0;
+    next_ls[lid] = max(D[D_SCAL + 1u][lid] + controller, MIN_LOG_SCALE);
+  }
+  workgroupBarrier();
+  let next = vec3f(next_ls[0], next_ls[1], next_ls[2]);
+  let scale = exp(next);
+  if (gid.x == 0u) {
+    D[D_SCAL + 2u] = vec4f(scale, 0.0);                          // step size of this update
+    D[D_SCAL + 3u] = vec4f(min(next, vec3f(MAX_LOG_SCALE)), 0.0); // history (DAT-capped), committed by dat_apply
+  }
   let i = gid.x;
   if (i >= NV) { return; }
-  let scale = D[D_SCAL + 2u].xyz;
   var p = cand(i) + scale * D[D_DIR + i].xyz;
   if (pinned(i)) { p = xpos(i); }
   D[D_PROP + i] = vec4f(p, 0.0);
@@ -839,11 +810,7 @@ fn clip_vertex(i: u32, pos: vec3f, delta: vec3f, n: vec3f, plane: vec3f, eps: f3
   if (t < 1.0) { atomicMin(&AT[A_FRAC + i], bitcast<u32>(t)); }
 }
 
-@compute @workgroup_size(${WG})
-fn dat_vt(@builtin(global_invocation_id) gid: vec3u) {
-  let k = gid.x;
-  let count = min(atomicLoad(&AT[A_VTCOUNT]), CAP_VT);
-  if (k >= count) { return; }
+fn dat_vt(k: u32) {
   let v = PL[P_VT + 2u * k]; let f = PL[P_VT + 2u * k + 1u];
   let t0 = ST[S_FACES + 3u * f]; let t1 = ST[S_FACES + 3u * f + 1u]; let t2 = ST[S_FACES + 3u * f + 2u];
   let dv = D[D_DISP + v].xyz; let d0 = D[D_DISP + t0].xyz; let d1 = D[D_DISP + t1].xyz; let d2 = D[D_DISP + t2].xyz;
@@ -864,11 +831,7 @@ fn dat_vt(@builtin(global_invocation_id) gid: vec3u) {
   clip_vertex(t2, p2, d2, -sep.n, plane, eps);
 }
 
-@compute @workgroup_size(${WG})
-fn dat_ee(@builtin(global_invocation_id) gid: vec3u) {
-  let k = gid.x;
-  let count = min(atomicLoad(&AT[A_EECOUNT]), CAP_EE);
-  if (k >= count) { return; }
+fn dat_ee(k: u32) {
   let ea = PL[P_EE + 2u * k]; let eb = PL[P_EE + 2u * k + 1u];
   let a0 = ST[S_EDGES + 2u * ea]; let a1 = ST[S_EDGES + 2u * ea + 1u];
   let b0 = ST[S_EDGES + 2u * eb]; let b1 = ST[S_EDGES + 2u * eb + 1u];
@@ -891,10 +854,18 @@ fn dat_ee(@builtin(global_invocation_id) gid: vec3u) {
 }
 
 // apply the truncated displacement inside the budget sphere around the snapshot reference;
+@compute @workgroup_size(${WG})
+fn dat_pairs(@builtin(global_invocation_id) gid: vec3u) {
+  let nvt = min(atomicLoad(&AT[A_VTCOUNT]), CAP_VT);
+  let nee = min(atomicLoad(&AT[A_EECOUNT]), CAP_EE);
+  if (gid.x < nvt) { dat_vt(gid.x); } else if (gid.x - nvt < nee) { dat_ee(gid.x - nvt); }
+}
+
 // history = (raw gradient, applied update); flags a snapshot refresh when a vertex reaches the budget
 @compute @workgroup_size(${WG})
 fn dat_apply(@builtin(global_invocation_id) gid: vec3u) {
   let i = gid.x;
+  if (i == 0u) { D[D_SCAL + 1u] = D[D_SCAL + 3u]; } // the log-scale history, now that propose is done with it
   if (i >= NV) { return; }
   let point = cand(i);
   let frac = bitcast<f32>(atomicLoad(&AT[A_FRAC + i]));
@@ -925,6 +896,7 @@ fn dat_apply(@builtin(global_invocation_id) gid: vec3u) {
 fn dat_apply_predictor(@builtin(global_invocation_id) gid: vec3u) {
   // same as dat_apply without touching the history (the predictor of the step start)
   let i = gid.x;
+  if (i == 0u) { atomicStore(&AT[A_ROUND], 0u); } // a later round re-projects only after a refresh
   if (i >= NV) { return; }
   let point = cand(i);
   let frac = bitcast<f32>(atomicLoad(&AT[A_FRAC + i]));
@@ -982,7 +954,7 @@ fn edge_center(e: u32) -> vec3f { return 0.5 * (cand(ST[S_EDGES + 2u * e]) + can
 @compute @workgroup_size(1)
 fn refresh_args() {
   let on = atomicLoad(&AT[A_REFRESH]) != 0u;
-  var n = array<u32, 4>(max(${TABLE}u, NV), max(NF, NE), NS + NE, 1u);
+  var n = array<u32, 4>(0u, max(max(NF, NE), NV), NS + NE, 1u);
   for (var k = 0u; k < 4u; k++) {
     var wgs = (n[k] + ${WG - 1}u) / ${WG}u;
     if (!on) { wgs = 0u; }
@@ -990,20 +962,16 @@ fn refresh_args() {
   }
 }
 
-@compute @workgroup_size(${WG})
-fn det_clear(@builtin(global_invocation_id) gid: vec3u) {
-  let i = gid.x;
-  if (i < ${TABLE}u) { atomicStore(&AT[A_GF + i], 0u); atomicStore(&AT[A_GE + i], 0u); }
-  if (i < NV) { D[D_REF + i] = D[D_CAND + i]; } // the new snapshot reference
-  if (i == 0u) {
-    atomicStore(&AT[A_VTCOUNT], 0u); atomicStore(&AT[A_EECOUNT], 0u);
-    atomicStore(&AT[A_REFRESH], 0u); atomicAdd(&AT[A_DETECTS], 1u); atomicStore(&AT[A_ROUND], 1u);
-  }
-}
 
 @compute @workgroup_size(${WG})
 fn det_count(@builtin(global_invocation_id) gid: vec3u) {
   let k = gid.x;
+  // (the hash counts were zeroed by the previous scan)
+  if (k < NV) { D[D_REF + k] = D[D_CAND + k]; } // the new snapshot reference
+  if (k == 0u) {
+    atomicStore(&AT[A_VTCOUNT], 0u); atomicStore(&AT[A_EECOUNT], 0u);
+    atomicStore(&AT[A_REFRESH], 0u); atomicAdd(&AT[A_DETECTS], 1u); atomicStore(&AT[A_ROUND], 1u);
+  }
   if (k < NF) { atomicAdd(&AT[A_GF + hash_cell(cell_of(face_center(k)))], 1u); }
   if (k < NE) { atomicAdd(&AT[A_GE + hash_cell(cell_of(edge_center(k)))], 1u); }
 }
@@ -1031,7 +999,7 @@ fn det_scan(@builtin(local_invocation_id) lid3: vec3u) {
       let cell = lid * per + k;
       PL[dst + cell] = run;
       atomicStore(&AT[cur + cell], run);
-      run += atomicLoad(&AT[src + cell]);
+      run += atomicExchange(&AT[src + cell], 0u); // zero the count for the next detection
     }
     if (lid == ${WG - 1}u) { PL[dst + ${TABLE}u] = run; }
     workgroupBarrier();
@@ -1118,14 +1086,13 @@ fn det_ee(e: u32) {
 fn pair_args() {
   let nvt = min(atomicLoad(&AT[A_VTCOUNT]), CAP_VT);
   let nee = min(atomicLoad(&AT[A_EECOUNT]), CAP_EE);
-  IND[18u] = (nvt + ${WG - 1}u) / ${WG}u; IND[19u] = 1u; IND[20u] = 1u;
-  IND[21u] = (nee + ${WG - 1}u) / ${WG}u; IND[22u] = 1u; IND[23u] = 1u;
+  IND[12u] = (nvt + nee + ${WG - 1}u) / ${WG}u; IND[13u] = 1u; IND[14u] = 1u;
 }
 `;
 }
 
 // indirect argument slots (in u32 words)
-const IND_CLEAR = 0, IND_PRIMS = 3, IND_QUERY = 6, IND_ONE = 9, IND_VT = 18, IND_EE = 21, IND_PRED = 24;
+const IND_PRIMS = 3, IND_QUERY = 6, IND_ONE = 9, IND_PAIRS = 12, IND_PRED = 24;
 
 export class NedoGPU {
   static async create(device, pack, weights, options = {}) {
@@ -1195,7 +1162,11 @@ export class NedoGPU {
     }
     this.D = Dl;
     const H = { H0: 0, N1: 96 * N, HN: 2 * 96 * N, POOL: 3 * 96 * N };
-    const hwords = 3 * 96 * N + 96 * nwgV;
+    // vertices per network workgroup: 32 needs ~28 KB of shared memory, 16 fits the 16 KB default
+    const tile = device.limits.maxComputeWorkgroupStorageSize >= 28 * 1024 && N > 1024 ? 32 : 16;
+    this.tile = tile;
+    const ntiles = Math.ceil(N / tile);
+    const hwords = 3 * 96 * N + 96 * ntiles;
     const A = { CG: 0, FRAC: 3 * N, VTCOUNT: 4 * N, EECOUNT: 4 * N + 1, REFRESH: 4 * N + 2, DETECTS: 4 * N + 3, ROUND: 4 * N + 4 };
     A.GF = 4 * N + 16; A.GE = A.GF + TABLE; A.GFC = A.GE + TABLE; A.GEC = A.GFC + TABLE;
     const awords = A.GEC + TABLE;
@@ -1211,8 +1182,9 @@ export class NedoGPU {
     const gamma = so.gamma;
     this.queryRadius = queryRadius;
     const layout = {
+      tile,
       u: {
-        NV: N, NS: meta.numSurface, NF: meta.numFaces, NE: meta.numEdges, NC, NWG_V: nwgV,
+        NV: N, NS: meta.numSurface, NF: meta.numFaces, NE: meta.numEdges, NC, NWG_V: nwgV, NTILES: ntiles,
         FREE_COUNT: Math.max(1, 3 * (N - arrays.pinned.reduce((a, b) => a + b, 0))),
         CAP_VT: capVT, CAP_EE: capEE, HISTORY_PASS: 1,
         S_REST: S.rest, S_MASS: S.mass, S_PIN: S.pinned, S_FACES: S.faces, S_EDGES: S.edges, S_HINGES: S.hinges,
@@ -1269,6 +1241,8 @@ export class NedoGPU {
     device.queue.writeBuffer(this.bWT, 0, wt);
     this.readBuf = device.createBuffer({ size: N * 16, usage: GPUBufferUsage.MAP_READ | GPUBufferUsage.COPY_DST });
     this.statBuf = device.createBuffer({ size: 64, usage: GPUBufferUsage.MAP_READ | GPUBufferUsage.COPY_DST });
+    // positions ride along with step batches into a small ring of staging buffers
+    this.ring = [0, 1, 2].map(() => ({ buf: device.createBuffer({ size: N * 16, usage: GPUBufferUsage.MAP_READ | GPUBufferUsage.COPY_DST }), busy: false }));
     this.reading = false;
     this.statReading = false;
     this.capVT = capVT;
@@ -1304,9 +1278,9 @@ export class NedoGPU {
     });
     this.bg1 = device.createBindGroup({ layout: bgl1, entries: [{ binding: 0, resource: { buffer: this.bIND } }] });
     const withInd = new Set(["refresh_args", "pair_args", "pred_args"]);
-    const names = ["predict", "dat_init", "copy_x_to_cand", "pred_init", "round_clear", "pred_args", "contact_vt", "contact_ee", "vertex_grad", "reduce_rms",
-      "nn_encode", "nn_block", "nn_pool", "nn_controller", "propose", "dat_vt", "dat_ee", "dat_apply", "dat_apply_predictor", "finish",
-      "refresh_args", "det_clear", "det_count", "det_scan", "det_fill", "det_pairs", "pair_args"];
+    const names = ["predict", "pred_init", "pred_args", "contact_pairs", "vertex_grad",
+      "nn_encode", "nn_block", "propose", "dat_pairs", "dat_apply", "dat_apply_predictor", "finish",
+      "refresh_args", "det_count", "det_scan", "det_fill", "det_pairs", "pair_args"];
     this.pipes = {};
     await Promise.all(names.map(async (name) => {
       this.pipes[name] = await device.createComputePipelineAsync({
@@ -1350,13 +1324,16 @@ export class NedoGPU {
     const p = this.pull;
     const velScale = this.dt * Math.exp(-this.damping * this.dt);
     this.device.queue.writeBuffer(this.bU, 0, new Float32Array([
-      velScale, this.pullAlpha, p ? 1 : 0, 0,
-      p ? p.target[0] : 0, p ? p.target[1] : 0, p ? p.target[2] : 0, 0,
+      velScale, this.pullAlpha, p ? 1 : 0, p ? p.speed * this.dt : 0,
+      p ? p.goal[0] : 0, p ? p.goal[1] : 0, p ? p.goal[2] : 0, 0,
     ]));
   }
 
-  /** Grab: ids with weights in (0, 1], offsets from the target (Float32Array(3 * ids.length)). */
-  setPull(ids, weights, offsets, target) {
+  /**
+   * Grab: ids with weights in (0, 1], offsets from the target (Float32Array(3 * ids.length)). The target starts at
+   * `target` and follows movePull's goal at up to `speed` m/s of simulated time.
+   */
+  setPull(ids, weights, offsets, target, speed = 1e9) {
     const N = this.N;
     const data = new Float32Array(N * 4);
     ids.forEach((id, k) => {
@@ -1364,13 +1341,14 @@ export class NedoGPU {
       data[4 * id + 3] = weights[k];
     });
     this.device.queue.writeBuffer(this.bD, this.D.PULL * 16, data);
-    this.pull = { target: [...target] };
+    this.device.queue.writeBuffer(this.bD, (this.D.SCAL + 4) * 16, new Float32Array([target[0], target[1], target[2], 0]));
+    this.pull = { goal: [...target], speed };
     this.#writeParams();
   }
 
-  movePull(target) {
+  movePull(goal) {
     if (!this.pull) return;
-    this.pull.target = [...target];
+    this.pull.goal = [...goal];
     this.#writeParams();
   }
 
@@ -1388,11 +1366,13 @@ export class NedoGPU {
 
   // ---------------------------------------------------------------------------------- stepping
   #dispatch(pass, name, count) {
+    if (this.recording) { this.recording.push([name, count, false]); return; }
     pass.setPipeline(this.pipes[name]);
     pass.dispatchWorkgroups(count);
   }
 
   #indirect(pass, name, slot) {
+    if (this.recording) { this.recording.push([name, slot, true]); return; }
     pass.setPipeline(this.pipes[name]);
     pass.dispatchWorkgroupsIndirect(this.bIND, slot * 4);
   }
@@ -1401,7 +1381,6 @@ export class NedoGPU {
     // every size comes from refresh_args: zero workgroups when no vertex reached its budget
     pass.setBindGroup(1, this.bg1);
     this.#dispatch(pass, "refresh_args", 1);
-    this.#indirect(pass, "det_clear", IND_CLEAR);
     this.#indirect(pass, "det_count", IND_PRIMS);
     this.#indirect(pass, "det_scan", IND_ONE);
     this.#indirect(pass, "det_fill", IND_PRIMS);
@@ -1412,54 +1391,89 @@ export class NedoGPU {
   #encodeStep(pass, finish = true) {
     const N = this.N;
     const nv = Math.ceil(N / WG);
-    const tiles = Math.ceil(N / TILE);
+    const tiles = Math.ceil(N / this.tile);
     pass.setBindGroup(0, this.bg0);
     pass.setBindGroup(1, this.bg1);
-    this.#dispatch(pass, "predict", nv);
     // predictor: move the candidate from x toward the gravity-adjusted inertial target with DAT
-    this.#dispatch(pass, "copy_x_to_cand", nv);
+    this.#dispatch(pass, "predict", nv);
     this.#detectIfFlagged(pass);
-    this.#dispatch(pass, "dat_init", nv);
-    this.#indirect(pass, "dat_vt", IND_VT);
-    this.#indirect(pass, "dat_ee", IND_EE);
+    this.#indirect(pass, "dat_pairs", IND_PAIRS);
     this.#dispatch(pass, "dat_apply_predictor", nv);
-    for (let k = 1; k < 3; k++) {
-      this.#dispatch(pass, "round_clear", 1);
+    for (let k = 1; k < 3; k++) { // repeated only after a contact refresh
       this.#detectIfFlagged(pass);
       this.#dispatch(pass, "pred_args", 1);
       this.#indirect(pass, "pred_init", IND_PRED);
-      this.#indirect(pass, "dat_vt", IND_PRED + 3);
-      this.#indirect(pass, "dat_ee", IND_PRED + 6);
+      this.#indirect(pass, "dat_pairs", IND_PRED + 3);
       this.#indirect(pass, "dat_apply_predictor", IND_PRED);
     }
     for (let it = 0; it < this.iterations; it++) {
       this.#detectIfFlagged(pass);
-      this.#indirect(pass, "contact_vt", IND_VT);
-      this.#indirect(pass, "contact_ee", IND_EE);
+      this.#indirect(pass, "contact_pairs", IND_PAIRS);
       this.#dispatch(pass, "vertex_grad", nv);
-      this.#dispatch(pass, "reduce_rms", 1);
       this.#dispatch(pass, "nn_encode", tiles);
       this.#dispatch(pass, "nn_block", tiles);
-      this.#dispatch(pass, "nn_pool", nv);
-      this.#dispatch(pass, "nn_controller", 1);
       this.#dispatch(pass, "propose", nv);
-      this.#indirect(pass, "dat_vt", IND_VT);
-      this.#indirect(pass, "dat_ee", IND_EE);
+      this.#indirect(pass, "dat_pairs", IND_PAIRS);
       this.#dispatch(pass, "dat_apply", nv);
     }
     this.#detectIfFlagged(pass);
     if (finish) this.#dispatch(pass, "finish", nv);
   }
 
-  /** Encode `count` steps in one command buffer and submit; does not wait. */
-  step(count = 1, finish = true) {
+  /**
+   * Encode `count` steps in one command buffer and submit; does not wait. With `onPositions`, the positions after
+   * the batch are copied out in the same submit and handed over as (Float32Array xyz, step count) once the GPU is
+   * done with it (skipped when every staging buffer is still mapped).
+   */
+  step(count = 1, finish = true, onPositions = null) {
     const enc = this.device.createCommandEncoder();
     const pass = enc.beginComputePass();
     for (let s = 0; s < count; s++) this.#encodeStep(pass, finish || s < count - 1);
     pass.end();
+    const slot = onPositions ? this.ring.find((r) => !r.busy) : null;
+    if (slot) {
+      slot.busy = true;
+      enc.copyBufferToBuffer(this.bD, this.D.X * 16, slot.buf, 0, this.N * 16);
+    }
     this.device.queue.submit([enc.finish()]);
     this.time += count * this.dt;
     this.steps += count;
+    if (slot) {
+      const steps = this.steps, N = this.N;
+      slot.buf.mapAsync(GPUMapMode.READ).then(() => {
+        const src = new Float32Array(slot.buf.getMappedRange());
+        const out = new Float32Array(N * 3);
+        for (let i = 0; i < N; i++) { out[3 * i] = src[4 * i]; out[3 * i + 1] = src[4 * i + 1]; out[3 * i + 2] = src[4 * i + 2]; }
+        slot.buf.unmap();
+        slot.busy = false;
+        onPositions(out, steps);
+      }).catch(() => { slot.busy = false; });
+    }
+  }
+
+  /** Run `count` steps one kernel per submit and return {kernel: [calls, ms]} (diagnostics only: slow). */
+  async profile(count = 1) {
+    const calls = this.recording = [];
+    const dummy = { setBindGroup() {} };
+    try { for (let s = 0; s < count; s++) this.#encodeStep(dummy); } finally { this.recording = null; }
+    const out = {};
+    await this.device.queue.onSubmittedWorkDone();
+    for (const [name, arg, ind] of calls) {
+      const enc = this.device.createCommandEncoder();
+      const pass = enc.beginComputePass();
+      pass.setBindGroup(0, this.bg0);
+      pass.setBindGroup(1, this.bg1);
+      if (ind) this.#indirect(pass, name, arg); else this.#dispatch(pass, name, arg);
+      pass.end();
+      const t0 = performance.now();
+      this.device.queue.submit([enc.finish()]);
+      await this.device.queue.onSubmittedWorkDone();
+      const o = out[name] ??= [0, 0];
+      o[0]++; o[1] += performance.now() - t0;
+    }
+    this.time += count * this.dt;
+    this.steps += count;
+    return out;
   }
 
   /** Copy the positions to the CPU. Resolves null when a read is already in flight. */
@@ -1527,6 +1541,6 @@ export class NedoGPU {
   }
 
   destroy() {
-    for (const b of [this.bST, this.bWT, this.bD, this.bHB, this.bAT, this.bPL, this.bU, this.bIND, this.readBuf, this.statBuf]) b.destroy();
+    for (const b of [this.bST, this.bWT, this.bD, this.bHB, this.bAT, this.bPL, this.bU, this.bIND, this.readBuf, this.statBuf, ...this.ring.map((r) => r.buf)]) b.destroy();
   }
 }

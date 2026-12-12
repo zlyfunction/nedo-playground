@@ -6,7 +6,8 @@
 import { NedoGPU, loadPack } from './nedo-gpu.js';
 
 const PULL_SPEED = 4.0; // fastest motion of the pull target [m/s]: a jump of the pointer does not throw the mesh
-const BATCH_MS = 24;
+// GPU time per submit: under a frame, so the page's own rendering (WebGL, same GPU) is never starved
+const BATCH_MS = 12;
 const MAX_BATCH = 12; // steps sent to the GPU in one frame at most
 
 let devicePromise = null;
@@ -19,7 +20,9 @@ export function gpuDevice() {
       if (!navigator.gpu) return null;
       const adapter = await navigator.gpu.requestAdapter({ powerPreference: 'high-performance' });
       if (!adapter) return null;
-      const device = await adapter.requestDevice();
+      // the network kernels use 32-vertex tiles when 32 KB of workgroup memory is available
+      const shared = Math.min(adapter.limits.maxComputeWorkgroupStorageSize, 32768);
+      const device = await adapter.requestDevice({ requiredLimits: { maxComputeWorkgroupStorageSize: shared } });
       const info = adapter.info ?? {};
       device.label = info.description || [info.vendor, info.architecture].filter(Boolean).join(' ') || 'WebGPU';
       return device;
@@ -56,6 +59,8 @@ export class LiveNeDO {
     this.inFlight = 0;
     this.stepMs = null;
     this.lastDone = 0;
+    this.shownSteps = 0;
+    this.generation = 0; // bumped by start(): positions of batches sent before a restart are dropped
     this.rate = 1;
     this.rateClock = { wall: performance.now(), sim: 0 };
     this.stats = null;
@@ -95,6 +100,8 @@ export class LiveNeDO {
     }
     this.x.set(x);
     this.sim.setState(x, v);
+    this.generation++;
+    this.shownSteps = 0;
     this.sim.iterations = this.iterations;
     this.sim.setDamping(this.damping);
     this.grab = null;
@@ -114,10 +121,10 @@ export class LiveNeDO {
       const fit = this.stepMs ? Math.max(1, Math.floor(BATCH_MS / this.stepMs)) : 1;
       const count = Math.min(due, MAX_BATCH, fit);
       const sent = performance.now();
-      if (this.grab) {
-        // the pull target moves in simulated time, one step per submit (its uniform is written in between)
-        for (let k = 0; k < count; k++) { this.#movePull(dt); this.sim.step(1); }
-      } else this.sim.step(count);
+      const gen = this.generation;
+      this.sim.step(count, true, (x, steps) => {
+        if (gen === this.generation && steps > this.shownSteps) { this.shownSteps = steps; this.x.set(x); }
+      });
       this.inFlight++;
       this.device.queue.onSubmittedWorkDone().then(() => {
         this.inFlight--;
@@ -130,7 +137,6 @@ export class LiveNeDO {
       this.time += count * dt;
     }
     this.acc = Math.min(this.acc, 2 * MAX_BATCH * dt); // time the GPU cannot follow is dropped
-    this.sim.readPositions().then((x) => { if (x) this.x.set(x); }).catch(() => {});
     const now = performance.now();
     if (now - this.rateClock.wall > 500) {
       this.rate = (this.time - this.rateClock.sim) / ((now - this.rateClock.wall) / 1000);
@@ -158,28 +164,21 @@ export class LiveNeDO {
       offsets.push(x[3 * hit] - point[0], x[3 * hit + 1] - point[1], x[3 * hit + 2] - point[2]);
     }
     this.sim.pullAlpha = this.meta.live.pullAlpha ?? 1.0;
-    this.sim.setPull(ids, weights, offsets, point);
-    this.grab = { ids, weights, offsets, target: point.slice(), goal: point.slice(), hit };
+    this.sim.setPull(ids, weights, offsets, point, PULL_SPEED);
+    this.grab = { ids, weights, offsets, hit, target: point.slice() }; // target: the pointer (the page draws it)
     return true;
   }
 
-  grabMove(point) { if (this.grab) this.grab.goal = point.slice(); }
+  grabMove(point) {
+    if (!this.grab) return;
+    this.grab.target = point.slice();
+    this.sim.movePull(point);
+  }
 
   grabEnd() {
     if (!this.grab) return;
     this.grab = null;
     this.sim.clearPull();
-  }
-
-  #movePull(elapsed) {
-    const g = this.grab;
-    if (!g) return;
-    const d = [g.goal[0] - g.target[0], g.goal[1] - g.target[1], g.goal[2] - g.target[2]];
-    const len = Math.hypot(d[0], d[1], d[2]);
-    if (len < 1e-6) return;
-    const part = Math.min(1, (PULL_SPEED * elapsed) / len);
-    for (let k = 0; k < 3; k++) g.target[k] += d[k] * part;
-    this.sim.movePull(g.target);
   }
 
   /** Where the grabbed patch holds the pointer's point (equals the target when the pull is satisfied). */
