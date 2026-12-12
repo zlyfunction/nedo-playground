@@ -107,7 +107,6 @@ export class LiveNeDO {
   step(elapsed) {
     if (this.lost) return;
     const dt = this.sim.dt;
-    this.#movePull(elapsed);
     this.acc += elapsed;
     const due = Math.floor(this.acc / dt + 1e-6);
     if (due > 0 && this.inFlight < 2) {
@@ -115,7 +114,10 @@ export class LiveNeDO {
       const fit = this.stepMs ? Math.max(1, Math.floor(BATCH_MS / this.stepMs)) : 1;
       const count = Math.min(due, MAX_BATCH, fit);
       const sent = performance.now();
-      this.sim.step(count);
+      if (this.grab) {
+        // the pull target moves in simulated time, one step per submit (its uniform is written in between)
+        for (let k = 0; k < count; k++) { this.#movePull(dt); this.sim.step(1); }
+      } else this.sim.step(count);
       this.inFlight++;
       this.device.queue.onSubmittedWorkDone().then(() => {
         this.inFlight--;
