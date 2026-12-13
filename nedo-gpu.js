@@ -1137,7 +1137,6 @@ fn refit_snapshot(@builtin(workgroup_id) gid: vec3u, @builtin(local_invocation_i
   if (lane == 0u) {
     wgRefresh = atomicLoad(&AT[A_REFRESH]);
     if (gid.x == 0u) {
-      atomicStore(&AT[A_LAST_REFRESH], wgRefresh);
       let vtWgs = (NS * QUERY_LANES + 63u) / 64u;
       let eeWgs = (NE * QUERY_LANES + 63u) / 64u;
       IND[0u] = select(0u, vtWgs, wgRefresh != 0u); IND[1u] = 1u; IND[2u] = 1u;
@@ -1151,7 +1150,6 @@ fn refit_snapshot(@builtin(workgroup_id) gid: vec3u, @builtin(local_invocation_i
     atomicAdd(&AT[A_DETECTS], 1u);
     atomicStore(&AT[A_VTCOUNT], 0u);
     atomicStore(&AT[A_EECOUNT], 0u);
-    atomicStore(&AT[A_REFRESH], 0u);
   }
   if (vertex < NV) { D[D_REF + vertex] = D[D_CAND + vertex]; }
   if (gid.x >= TOTAL_CLUSTERS) { return; }
@@ -1304,12 +1302,14 @@ fn write_pair_dispatch() {
 
 @compute @workgroup_size(1)
 fn update_pair_dispatch() {
+  atomicStore(&AT[A_REFRESH], 0u);
   write_pair_dispatch();
 }
 
 @compute @workgroup_size(1)
 fn end_predictor_cycle() {
-  if (atomicLoad(&AT[A_LAST_REFRESH]) == 0u) { atomicStore(&AT[A_ROUND], 0u); }
+  if (atomicLoad(&AT[A_REFRESH]) == 0u) { atomicStore(&AT[A_ROUND], 0u); }
+  atomicStore(&AT[A_REFRESH], 0u);
   write_pair_dispatch();
 }
 `;
