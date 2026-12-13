@@ -37,18 +37,86 @@ export function gpuDevice() {
   return devicePromise;
 }
 
+function ptToTriDist2(px, py, pz, ax, ay, az, bx, by, bz, cx, cy, cz) {
+  const abx = bx - ax, aby = by - ay, abz = bz - az;
+  const acx = cx - ax, acy = cy - ay, acz = cz - az;
+  const apx = px - ax, apy = py - ay, apz = pz - az;
+  const d1 = abx * apx + aby * apy + abz * apz;
+  const d2 = acx * apx + acy * apy + acz * apz;
+  if (d1 <= 0 && d2 <= 0) return apx * apx + apy * apy + apz * apz;
+  const bpx = px - bx, bpy = py - by, bpz = pz - bz;
+  const d3 = abx * bpx + aby * bpy + abz * bpz;
+  const d4 = acx * bpx + acy * bpy + acz * bpz;
+  if (d3 >= 0 && d4 <= d3) return bpx * bpx + bpy * bpy + bpz * bpz;
+  const vc = d1 * d4 - d3 * d2;
+  if (vc <= 0 && d1 >= 0 && d3 <= 0) {
+    const v = d1 / (d1 - d3);
+    const dx = px - (ax + v * abx), dy = py - (ay + v * aby), dz = pz - (az + v * abz);
+    return dx * dx + dy * dy + dz * dz;
+  }
+  const cpx = px - cx, cpy = py - cy, cpz = pz - cz;
+  const d5 = abx * cpx + aby * cpy + abz * cpz;
+  const d6 = acx * cpx + acy * cpy + acz * cpz;
+  if (d6 >= 0 && d5 <= d6) return cpx * cpx + cpy * cpy + cpz * cpz;
+  const vb = d5 * d2 - d1 * d6;
+  if (vb <= 0 && d2 >= 0 && d6 <= 0) {
+    const w = d2 / (d2 - d6);
+    const dx = px - (ax + w * acx), dy = py - (ay + w * acy), dz = pz - (az + w * acz);
+    return dx * dx + dy * dy + dz * dz;
+  }
+  const va = d3 * d6 - d5 * d4;
+  if (va <= 0 && (d4 - d3) >= 0 && (d5 - d6) >= 0) {
+    const w = (d4 - d3) / ((d4 - d3) + (d5 - d6));
+    const dx = px - (bx + w * (cx - bx)), dy = py - (by + w * (cy - by)), dz = pz - (bz + w * (cz - bz));
+    return dx * dx + dy * dy + dz * dz;
+  }
+  const denom = 1 / (va + vb + vc);
+  const v = vb * denom, w = vc * denom;
+  const dx = px - (ax + abx * v + acx * w);
+  const dy = py - (ay + aby * v + acy * w);
+  const dz = pz - (az + abz * v + acz * w);
+  return dx * dx + dy * dy + dz * dz;
+}
+
+function pointInsideTris(px, py, pz, x, faces, triList) {
+  let hits = 0;
+  for (let ti = 0; ti < triList.length; ti++) {
+    const f = triList[ti] * 3;
+    const ia = faces[f] * 3, ib = faces[f + 1] * 3, ic = faces[f + 2] * 3;
+    const ax = x[ia], ay = x[ia + 1], az = x[ia + 2];
+    const e1x = x[ib] - ax, e1y = x[ib + 1] - ay, e1z = x[ib + 2] - az;
+    const e2x = x[ic] - ax, e2y = x[ic + 1] - ay, e2z = x[ic + 2] - az;
+    // Ray along +X: h = cross((1,0,0), e2) = (0, -e2z, e2y)
+    const det = -e1y * e2z + e1z * e2y;
+    if (Math.abs(det) < 1e-10) continue;
+    const inv = 1 / det;
+    const sx = px - ax, sy = py - ay, sz = pz - az;
+    const u = (-sy * e2z + sz * e2y) * inv;
+    if (u < 0 || u > 1) continue;
+    const qx = sy * e1z - sz * e1y;
+    const qy = sz * e1x - sx * e1z;
+    const qz = sx * e1y - sy * e1x;
+    const v = qx * inv;
+    if (v < 0 || u + v > 1) continue;
+    const t = (e2x * qx + e2y * qy + e2z * qz) * inv;
+    if (t > 1e-7) hits++;
+  }
+  return (hits & 1) === 1;
+}
+
 /**
- * Separate any slightly overlapping distinct components (e.g., from int16 quantization in baked
- * frames.bin.gz) so DAT never starts with a trapped/snagged vertex between touching solids.
+ * Separate any overlapping or touching distinct solid components (e.g., from int16 quantization
+ * in baked frames.bin.gz) using exact point-in-mesh + vertex-to-triangle distance so DAT never
+ * starts with a vertex penetrated inside a neighbor solid.
  */
-function separateComponents(x, comp, numSurface, numTotal) {
-  if (!comp) return;
+function separateComponents(x, comp, faces, numSurface, numTotal) {
+  if (!comp || !faces) return;
   const comps = new Map();
   for (let i = 0; i < numSurface; i++) {
     const c = comp[i];
     let info = comps.get(c);
     if (!info) {
-      info = { lo: [Infinity, Infinity, Infinity], hi: [-Infinity, -Infinity, -Infinity], verts: [], cx: 0, cy: 0, cz: 0 };
+      info = { lo: [Infinity, Infinity, Infinity], hi: [-Infinity, -Infinity, -Infinity], verts: [], tris: [], cx: 0, cy: 0, cz: 0 };
       comps.set(c, info);
     }
     const px = x[3 * i], py = x[3 * i + 1], pz = x[3 * i + 2];
@@ -59,50 +127,67 @@ function separateComponents(x, comp, numSurface, numTotal) {
     info.verts.push(i);
   }
   if (comps.size < 2) return;
+  const nf = faces.length / 3;
+  for (let f = 0; f < nf; f++) {
+    const info = comps.get(comp[faces[3 * f]]);
+    if (info) info.tris.push(f);
+  }
   const list = [...comps.entries()].map(([id, info]) => {
     const n = info.verts.length;
     info.cx /= n; info.cy /= n; info.cz /= n;
     return [id, info];
   });
-  const shift = new Map();
-  for (const [id] of list) shift.set(id, [0, 0, 0]);
 
-  const margin = 0.005;
-  for (let a = 0; a < list.length; a++) {
-    const [idA, A] = list[a];
-    for (let b = a + 1; b < list.length; b++) {
-      const [idB, B] = list[b];
-      if (A.hi[0] + margin < B.lo[0] || B.hi[0] + margin < A.lo[0] ||
-          A.hi[1] + margin < B.lo[1] || B.hi[1] + margin < A.lo[1] ||
-          A.hi[2] + margin < B.lo[2] || B.hi[2] + margin < A.lo[2]) continue;
-      // Check minimum surface vertex distance between A and B
-      let minD2 = Infinity;
-      for (let ia = 0; ia < A.verts.length; ia++) {
-        const va = A.verts[ia] * 3;
-        const ax = x[va], ay = x[va + 1], az = x[va + 2];
-        if (ax < B.lo[0] - margin || ax > B.hi[0] + margin ||
-            ay < B.lo[1] - margin || ay > B.hi[1] + margin ||
-            az < B.lo[2] - margin || az > B.hi[2] + margin) continue;
-        for (let ib = 0; ib < B.verts.length; ib++) {
-          const vb = B.verts[ib] * 3;
-          const dx = ax - x[vb], dy = ay - x[vb + 1], dz = az - x[vb + 2];
-          const d2 = dx * dx + dy * dy + dz * dz;
-          if (d2 < minD2) minD2 = d2;
+  const gapMin = 0.0035; // 3.5 mm minimum surface clearance
+  const gapMin2 = gapMin * gapMin;
+  const shiftComp = (id, info, dx, dz) => {
+    for (let i = 0; i < numTotal; i++) {
+      if (comp[i] === id) { x[3 * i] += dx; x[3 * i + 2] += dz; }
+    }
+    info.lo[0] += dx; info.hi[0] += dx; info.cx += dx;
+    info.lo[2] += dz; info.hi[2] += dz; info.cz += dz;
+  };
+  const pairTouching = (A, B) => {
+    if (A.hi[0] + gapMin < B.lo[0] || B.hi[0] + gapMin < A.lo[0] ||
+        A.hi[1] + gapMin < B.lo[1] || B.hi[1] + gapMin < A.lo[1] ||
+        A.hi[2] + gapMin < B.lo[2] || B.hi[2] + gapMin < A.lo[2]) return false;
+    for (const [P, Q] of [[A, B], [B, A]]) {
+      for (let vi = 0; vi < P.verts.length; vi++) {
+        const v = P.verts[vi] * 3;
+        const px = x[v], py = x[v + 1], pz = x[v + 2];
+        if (px < Q.lo[0] - gapMin || px > Q.hi[0] + gapMin ||
+            py < Q.lo[1] - gapMin || py > Q.hi[1] + gapMin ||
+            pz < Q.lo[2] - gapMin || pz > Q.hi[2] + gapMin) continue;
+        if (pointInsideTris(px, py, pz, x, faces, Q.tris)) return true;
+        for (let ti = 0; ti < Q.tris.length; ti++) {
+          const f = Q.tris[ti] * 3;
+          const ia = faces[f] * 3, ib = faces[f + 1] * 3, ic = faces[f + 2] * 3;
+          if (ptToTriDist2(px, py, pz, x[ia], x[ia + 1], x[ia + 2], x[ib], x[ib + 1], x[ib + 2], x[ic], x[ic + 1], x[ic + 2]) < gapMin2) {
+            return true;
+          }
         }
       }
-      if (minD2 < margin * margin) {
+    }
+    return false;
+  };
+
+  for (let pass = 0; pass < 10; pass++) {
+    let moved = false;
+    for (let a = 0; a < list.length; a++) {
+      const [idA, A] = list[a];
+      for (let b = a + 1; b < list.length; b++) {
+        const [idB, B] = list[b];
+        if (!pairTouching(A, B)) continue;
         let dx = B.cx - A.cx, dz = B.cz - A.cz;
         const l = Math.hypot(dx, dz) || 1;
         dx /= l; dz /= l;
-        const push = 0.5 * (margin - Math.sqrt(minD2) + 0.003);
-        shift.get(idA)[0] -= dx * push; shift.get(idA)[2] -= dz * push;
-        shift.get(idB)[0] += dx * push; shift.get(idB)[2] += dz * push;
+        const step = 0.0025;
+        shiftComp(idA, A, -dx * step, -dz * step);
+        shiftComp(idB, B, dx * step, dz * step);
+        moved = true;
       }
     }
-  }
-  for (let i = 0; i < numTotal; i++) {
-    const s = shift.get(comp[i]);
-    if (s) { x[3 * i] += s[0]; x[3 * i + 2] += s[2]; }
+    if (!moved) break;
   }
 }
 
@@ -170,8 +255,8 @@ export class LiveNeDO {
     } else if (ns < n && this.interior) {
       this.interior.start(pos, vel);
       x.set(this.interior.x);
-      // Prevent int16 quantization overlap between adjacent letters from trapping DAT
-      separateComponents(x, this.comp, ns, n);
+      // Prevent int16 quantization penetration between adjacent letters from trapping DAT
+      separateComponents(x, this.comp, this.sim.arrays.faces, ns, n);
       const sum = new Map();
       for (let i = 0; i < ns; i++) {
         const c = this.comp[i];

@@ -1015,6 +1015,12 @@ fn dat_vt(@builtin(global_invocation_id) gid: vec3u) {
   if (any(vHi + pad < tLo) || any(tHi + pad < vLo)) { return; }
   let sep = vt_separator(pv, p0, p1, p2, eps);
   if (!sep.valid) { return; }
+  // Closed volumetric solids have outward-oriented boundary faces: never place an inward-flipped
+  // separator that would harpoon-trap an already slightly-penetrated vertex inside another solid.
+  if (IS_TET) {
+    let outN = cross(p1 - p0, p2 - p0);
+    if (dot(sep.n, outN) < 0.0) { return; }
+  }
   let v_app = max(-dot(sep.n, dv), 0.0);
   let t_app = max(max(dot(sep.n, d0), dot(sep.n, d1)), max(dot(sep.n, d2), 0.0));
   let plane = division_plane(sep.n, sep.support, sep.gap, v_app, t_app, eps);
