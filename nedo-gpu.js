@@ -172,6 +172,7 @@ struct Params {
   pull_on: f32,
   pull_step: f32,      // max pull target movement per step [m]
   pull_target: vec4f,  // xyz = pointer goal, w = mass damping rate
+  damp_params: vec4f,  // x = relDamping, y = sleepSpeed, z = sleepFactor, w = pad
 };
 
 struct Bounds {
@@ -1015,12 +1016,6 @@ fn dat_vt(@builtin(global_invocation_id) gid: vec3u) {
   if (any(vHi + pad < tLo) || any(tHi + pad < vLo)) { return; }
   let sep = vt_separator(pv, p0, p1, p2, eps);
   if (!sep.valid) { return; }
-  // Closed volumetric solids have outward-oriented boundary faces: never place an inward-flipped
-  // separator that would harpoon-trap an already slightly-penetrated vertex inside another solid.
-  if (IS_TET) {
-    let outN = cross(p1 - p0, p2 - p0);
-    if (dot(sep.n, outN) < 0.0) { return; }
-  }
   let v_app = max(-dot(sep.n, dv), 0.0);
   let t_app = max(max(dot(sep.n, d0), dot(sep.n, d1)), max(dot(sep.n, d2), 0.0));
   let plane = division_plane(sep.n, sep.support, sep.gap, v_app, t_app, eps);
@@ -1106,9 +1101,53 @@ fn finish(@builtin(global_invocation_id) gid: vec3u) {
   let i = gid.x;
   if (i >= NV) { return; }
   let x = cand(i);
-  D[D_VP + i] = D[D_V + i];
-  D[D_V + i] = vec4f((x - xpos(i)) / DT, 0.0);
+  let prevV = D[D_V + i].xyz;
+  var newV = (x - xpos(i)) / DT;
+  // Mild high-frequency reversal damping (> 90 deg velocity flip in a single 3.3 ms step)
+  let relDamp = P.damp_params.x;
+  if (relDamp > 0.0) {
+    let newSq = dot(newV, newV);
+    let prevSq = dot(prevV, prevV);
+    if (newSq > 1.0e-12 && prevSq > 1.0e-12) {
+      let cosAngle = dot(newV, prevV) * inverseSqrt(newSq * prevSq);
+      let rev = max(0.0, -cosAngle);
+      newV *= 1.0 - min(0.45, relDamp * 2.5) * rev;
+    }
+  }
+  D[D_VP + i] = vec4f(prevV, 0.0);
+  D[D_V + i] = vec4f(newV, 0.0);
+  D[D_RAWV + i] = vec4f(newV, 0.0);
   D[D_X + i] = vec4f(x, 0.0);
+}
+
+// 1-ring relative velocity damping + quadratic micro-settling (matches official NeDO WebGPU solver)
+@compute @workgroup_size(${WG})
+fn damp_velocity(@builtin(global_invocation_id) gid: vec3u) {
+  let i = gid.x;
+  if (i >= NV) { return; }
+  let relDamp = P.damp_params.x;
+  let sleepSpeed = P.damp_params.y;
+  let sleepFactor = P.damp_params.z;
+  if (relDamp <= 0.0 && sleepSpeed <= 0.0) { return; }
+  var v = D[D_RAWV + i].xyz;
+  if (relDamp > 0.0) {
+    let begin = ST[S_GRAPHPTR + i];
+    let end = ST[S_GRAPHPTR + i + 1u];
+    var avg = vec3f(0.0);
+    for (var e = begin; e < end; e++) {
+      avg += D[D_RAWV + ST[S_GRAPH + e]].xyz;
+    }
+    avg /= f32(max(end - begin, 1u));
+    v = mix(v, avg, relDamp);
+  }
+  if (sleepSpeed > 0.0) {
+    let speed = length(v);
+    let remain = 1.0 - smoothstep(0.0, sleepSpeed, speed);
+    let w = remain * remain;
+    v *= mix(1.0, sleepFactor, w);
+  }
+  if (pinned(i)) { v = vec3f(0.0); }
+  D[D_V + i] = vec4f(v, 0.0);
 }
 
 // ------------------------------------------------------------------------------ 3-level Clustered AABB BVH
@@ -1231,7 +1270,9 @@ fn query_vt(@builtin(global_invocation_id) gid: vec3u) {
         let i0 = ST[S_FACES + 3u * f]; let i1 = ST[S_FACES + 3u * f + 1u]; let i2 = ST[S_FACES + 3u * f + 2u];
         if (near_contains(i0, v) || near_contains(i1, v) || near_contains(i2, v)) { continue; }
         if (point_tri_dist2(p, cand(i0), cand(i1), cand(i2)) >= r2) { continue; }
-        if (REST_EXCLUSION > 0.0 && point_tri_dist2(rest(v), rest(i0), rest(i1), rest(i2)) < restExcl2) { continue; }
+        let sameComp = ST[S_COMP + v] == ST[S_COMP + i0];
+        let excl = select(REST_EXCLUSION, SELF_REST_EXCL, IS_TET && sameComp);
+        if (excl > 0.0 && point_tri_dist2(rest(v), rest(i0), rest(i1), rest(i2)) < excl * excl) { continue; }
         hits |= 1u << (slot - begin);
       }
       if (hits == 0u) { continue; }
@@ -1276,7 +1317,9 @@ fn query_ee(@builtin(global_invocation_id) gid: vec3u) {
         let b0 = ST[S_EDGES + 2u * o]; let b1 = ST[S_EDGES + 2u * o + 1u];
         if (near_contains(a0, b0) || near_contains(a0, b1) || near_contains(a1, b0) || near_contains(a1, b1)) { continue; }
         if (edge_edge_dist2(pa0, pa1, cand(b0), cand(b1)) >= r2) { continue; }
-        if (REST_EXCLUSION > 0.0 && edge_edge_dist2(rest(a0), rest(a1), rest(b0), rest(b1)) < restExcl2) { continue; }
+        let sameComp = ST[S_COMP + a0] == ST[S_COMP + b0];
+        let excl = select(REST_EXCLUSION, SELF_REST_EXCL, IS_TET && sameComp);
+        if (excl > 0.0 && edge_edge_dist2(rest(a0), rest(a1), rest(b0), rest(b1)) < excl * excl) { continue; }
         hits |= 1u << (slot - begin);
       }
       if (hits == 0u) { continue; }
@@ -1385,10 +1428,33 @@ export class NedoGPU {
     bvhOrder.set(eOrder, meta.numFaces);
     bvhOrder.set(vOrder, meta.numFaces + meta.numEdges);
 
+    // ---- connected component IDs per vertex (for inter-body vs same-solid self-contact filtering)
+    const parent = Int32Array.from({ length: N }, (_, i) => i);
+    const find = (a) => { while (parent[a] !== a) a = parent[a] = parent[parent[a]]; return a; };
+    const union = (a, b) => { const ra = find(a), rb = find(b); if (ra !== rb) parent[rb] = ra; };
+    if (this.isTet && arrays.tets) {
+      for (let t = 0; t < arrays.tets.length; t += 4) {
+        const a = arrays.tets[t];
+        union(a, arrays.tets[t + 1]); union(a, arrays.tets[t + 2]); union(a, arrays.tets[t + 3]);
+      }
+    } else if (arrays.faces) {
+      for (let f = 0; f < arrays.faces.length; f += 3) {
+        const a = arrays.faces[f];
+        union(a, arrays.faces[f + 1]); union(a, arrays.faces[f + 2]);
+      }
+    }
+    const compMap = new Map();
+    const compArr = new Uint32Array(N);
+    for (let i = 0; i < N; i++) {
+      const r = find(i);
+      if (!compMap.has(r)) compMap.set(r, compMap.size);
+      compArr[i] = compMap.get(r);
+    }
+
     // ---- static buffer
-    const staticArrays = { ...arrays, order: bvhOrder };
+    const staticArrays = { ...arrays, order: bvhOrder, comp: compArr };
     const orderKeys = ["rest", "mass", "pinned", "faces", "edges", "hinges", "bendW", "dm", "area", "tets", "tetDm", "tetVol",
-      "incEPtr", "incE", "incHPtr", "incH", "graphPtr", "graph", "nearPtr", "near", "order"];
+      "incEPtr", "incE", "incHPtr", "incH", "graphPtr", "graph", "nearPtr", "near", "order", "comp"];
     const S = {};
     let words = 0;
     for (const k of orderKeys) { S[k] = words; words += staticArrays[k] ? staticArrays[k].length : 0; }
@@ -1443,7 +1509,7 @@ export class NedoGPU {
     const Dl = {};
     let dwords = 0;
     for (const [k, size] of [
-      ["X", N], ["V", N], ["VP", N], ["INERT", N], ["TARGET", N], ["CAND", N], ["GRAD", N], ["LG", N],
+      ["X", N], ["V", N], ["VP", N], ["RAWV", N], ["INERT", N], ["TARGET", N], ["CAND", N], ["GRAD", N], ["LG", N],
       ["LU", N], ["REF", N], ["DISP", N], ["DIR", N], ["PULL", N], ["BODY", 2 * N * NC],
       ["PART", nwgV], ["POOL", ntiles * 24], ["SCAL", 8], ["CORNER", cornerSlots],
     ]) {
@@ -1475,10 +1541,11 @@ export class NedoGPU {
     const el = meta.elastic;
     const ph = meta.physics;
     const so = meta.solver;
-    // Larger BVH query radius for volumetric solids cuts refit frequency 3x on fast drags while keeping identical contact radius
-    const queryRadius = options.queryRadius ?? (this.isTet ? Math.max(so.queryRadius, 0.014) : so.queryRadius);
+    // Match official NeDO solver: 0.005 m for volumetric solids, 0.02 m for cloth
+    const queryRadius = options.queryRadius ?? so.queryRadius;
     const gamma = so.gamma;
     this.queryRadius = queryRadius;
+    const selfRestExcl = this.isTet ? Math.max(so.restExclusion, 2.0 * (meta.meanEdge ?? 0.024)) : so.restExclusion;
 
     const layout = {
       useF16: this.useF16,
@@ -1491,8 +1558,8 @@ export class NedoGPU {
         S_REST: S.rest, S_MASS: S.mass, S_PIN: S.pinned, S_FACES: S.faces, S_EDGES: S.edges, S_HINGES: S.hinges,
         S_BENDW: S.bendW, S_DM: S.dm, S_AREA: S.area, S_TETS: S.tets, S_TETDM: S.tetDm, S_TETVOL: S.tetVol,
         S_INCEPTR: S.incEPtr, S_INCE: S.incE, S_INCHPTR: S.incHPtr, S_INCH: S.incH, S_GRAPHPTR: S.graphPtr,
-        S_GRAPH: S.graph, S_NEARPTR: S.nearPtr, S_NEAR: S.near, S_ORDER: S.order,
-        D_X: Dl.X, D_V: Dl.V, D_VP: Dl.VP, D_INERT: Dl.INERT, D_TARGET: Dl.TARGET, D_CAND: Dl.CAND, D_GRAD: Dl.GRAD,
+        S_GRAPH: S.graph, S_NEARPTR: S.nearPtr, S_NEAR: S.near, S_ORDER: S.order, S_COMP: S.comp,
+        D_X: Dl.X, D_V: Dl.V, D_VP: Dl.VP, D_RAWV: Dl.RAWV, D_INERT: Dl.INERT, D_TARGET: Dl.TARGET, D_CAND: Dl.CAND, D_GRAD: Dl.GRAD,
         D_LG: Dl.LG, D_LU: Dl.LU, D_REF: Dl.REF, D_DISP: Dl.DISP, D_DIR: Dl.DIR, D_PULL: Dl.PULL,
         D_BODY: Dl.BODY, D_PART: Dl.PART, D_POOL: Dl.POOL, D_SCAL: Dl.SCAL, D_CORNER: Dl.CORNER,
         H_H0: H.H0, H_N1: H.N1, H_MEAN: H.MEAN,
@@ -1519,7 +1586,7 @@ export class NedoGPU {
         MU: el.mu, BULK: el.bulk ?? 0, SLOPE: el.slope ?? 0, LAM: el.lam ?? 1,
         GAMMA: gamma, DAT_RADIUS: 0.5 * gamma * queryRadius, QUERY_RADIUS: queryRadius,
         MAX_LOG_SCALE: Math.log(0.5 * gamma * queryRadius), MIN_LOG_SCALE: -20.0,
-        EDGE_EPS: so.edgeEps, REST_EXCLUSION: so.restExclusion,
+        EDGE_EPS: so.edgeEps, REST_EXCLUSION: so.restExclusion, SELF_REST_EXCL: selfRestExcl,
         CG_SCALE: 1048576.0,
       },
       colliders: meta.colliders,
@@ -1537,7 +1604,7 @@ export class NedoGPU {
     this.bAT = mk(awords * 4, S_, "atomics");
     this.bPL = mk(pwords * 4, S_, "pairs");
     this.bBVH = mk(bvhCount * 32, S_, "bvh");
-    this.bU = mk(32, GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST, "params");
+    this.bU = mk(48, GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST, "params");
     this.bIND = mk(24 * 4, GPUBufferUsage.STORAGE | GPUBufferUsage.INDIRECT | GPUBufferUsage.COPY_DST | GPUBufferUsage.COPY_SRC, "indirect");
     device.queue.writeBuffer(this.bST, 0, st);
     device.queue.writeBuffer(this.bWT, 0, wtUpload);
@@ -1592,7 +1659,7 @@ export class NedoGPU {
       "predict", "pred_init", "shell_elasticity", "tet_elasticity",
       "contact_vt", "contact_ee", "vertex_grad", "rms_finalize",
       "nn_encode_norm1", "nn_csr_mean", "nn_block_and_heads", "nn_scale_head", "propose",
-      "dat_vt", "dat_ee", "dat_apply", "dat_apply_predictor", "finish",
+      "dat_vt", "dat_ee", "dat_apply", "dat_apply_predictor", "finish", "damp_velocity",
       "refit_snapshot", "query_vt", "query_ee", "update_pair_dispatch", "end_predictor_cycle",
     ];
     this.pipes = {};
@@ -1640,11 +1707,21 @@ export class NedoGPU {
 
   #writeParams() {
     const p = this.pull;
-    const velScale = this.dt * Math.exp(-this.damping * this.dt);
-    const massDamp = this.damping * 0.25;
+    const d = this.damping;
+    // Map damping level [0, 0.5, 2, 6] to official NeDO variational + 1-ring relative + micro-settling presets
+    let massDamp = 0, relDamp = 0, sleepSpeed = 0, sleepFactor = 1;
+    if (d > 4) {
+      massDamp = 3.2; relDamp = this.isTet ? 0.18 : 0.12; sleepSpeed = this.isTet ? 0.075 : 0.06; sleepFactor = this.isTet ? 0.55 : 0.65;
+    } else if (d > 1) {
+      massDamp = 1.8; relDamp = this.isTet ? 0.12 : 0.08; sleepSpeed = this.isTet ? 0.07 : 0.055; sleepFactor = this.isTet ? 0.62 : 0.72;
+    } else if (d > 0) {
+      massDamp = 0.9; relDamp = this.isTet ? 0.075 : 0.045; sleepSpeed = this.isTet ? 0.065 : 0.05; sleepFactor = this.isTet ? 0.70 : 0.78;
+    }
+    const velScale = this.dt;
     this.device.queue.writeBuffer(this.bU, 0, new Float32Array([
       velScale, this.pullStiffness, p ? 1 : 0, p ? p.speed * this.dt : 0,
       p ? p.goal[0] : 0, p ? p.goal[1] : 0, p ? p.goal[2] : 0, massDamp,
+      relDamp, sleepSpeed, sleepFactor, 0,
     ]));
   }
 
@@ -1711,7 +1788,8 @@ export class NedoGPU {
     this.#indirect(pass, "dat_vt", IND_VT);
     this.#indirect(pass, "dat_ee", IND_EE);
     this.#dispatch(pass, "dat_apply_predictor", nv);
-    for (let k = 1; k < 3; k++) {
+    // Up to 8 indirect predictor cycles (0 workgroups once no vertex hits DAT_RADIUS)
+    for (let k = 1; k < 8; k++) {
       this.#detectIfFlagged(pass, true);
       this.#indirect(pass, "pred_init", IND_PRED_V);
       this.#indirect(pass, "dat_vt", IND_PRED_VT);
@@ -1768,6 +1846,7 @@ export class NedoGPU {
       if (this.iterDone >= this.iterations) {
         this.#detectIfFlagged(pass, false);
         this.#dispatch(pass, "finish", nv);
+        if (this.damping > 0) this.#dispatch(pass, "damp_velocity", nv);
         this.iterDone = 0;
         stepsCompleted++;
         this.steps++;

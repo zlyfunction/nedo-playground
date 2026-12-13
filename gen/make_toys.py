@@ -433,10 +433,10 @@ def build_google_toys():
     ], axis=0)
     graph_edges = np.unique(np.sort(te_raw, axis=1), axis=0).astype(np.int64)
 
-    # Material: bouncy squishy Google silicone/jelly (matches jelly_google's Stable Neo-Hookean!)
+    # Material: bouncy squishy Google silicone/jelly (aligned with official NeDO volumetric ball: E=8.5e4, nu=0.40)
     density = 1000.0
-    young = 5.5e4
-    nu = 0.42
+    young = 8.5e4
+    nu = 0.40
     mu = young / (2.0 * (1.0 + nu))
     lam = young * nu / ((1.0 + nu) * (1.0 - 2.0 * nu))
     # lame_shift=True in NeDO: lam_eff = lam + mu (actually Stable Neo-Hookean uses mu and lam directly;
@@ -479,7 +479,7 @@ def build_google_toys():
 
     edge_lens = np.linalg.norm(rest[edges[:, 1]] - rest[edges[:, 0]], axis=1)
     dt = 1.0 / 300.0
-    query_radius = 0.014
+    query_radius = 0.005
     gamma = 0.85
 
     arrays = {
@@ -512,7 +512,7 @@ def build_google_toys():
         "physics": {
             "dt": dt, "gravity": 9.81,
             "bodyRadius": 0.002, "bodyStiffness": 10000.0,
-            "clothRadius": 0.002, "clothStiffness": 1000.0,
+            "clothRadius": 0.002, "clothStiffness": 3000.0,
             "frictionEps": 0.01 * dt, "friction": 0.5, "clothFriction": 0.45,
         },
         "solver": {
